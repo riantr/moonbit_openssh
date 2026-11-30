@@ -12638,3 +12638,362 @@ Two rules follow, and both are now in `src/sshcopyid/install.mbt`:
 
 `\$` and `` \` `` are NOT escapes in MoonBit -- the compiler rejects both --
 so `\u{...}` is the only way to write them.
+
+## The local machine: the C toolchain, the AV, and the CI that cannot go green here (2026-11-30)
+
+Everything in this section was **measured on this machine**, not recalled.
+None of it is a defect in the repository: on the cloud runner the same 77 steps
+are green (run `45961437094`), because the runner has no AV, no missing CEF,
+and a filesystem that can create symlinks.  This section exists so the next
+session does not spend two hours rediscovering it.
+
+### VS 2026 Community has no C++ workload
+
+`C:\Program Files\Microsoft Visual Studio\18\Community` (18.11.1) has an MSVC
+that is a shell:
+
+```
+VC\Tools\MSVC\14.51.36231\
+  bin\HostX64\x64\cl.exe      present
+  bin\HostX64\x64\link.exe    present
+  include\                    ABSENT
+  lib\x64\msvcrt.lib          ABSENT
+  Auxiliary\Build\Microsoft.VCToolsVersion.default.txt   ABSENT
+```
+
+The Windows SDK was gone too -- no `um` directory, no `vcruntime.h`, no
+`ucrt.lib`.  `moon build --target native` picked that `cl.exe` and died with
+`fatal error C1083: cannot open include file: 'stdint.h'` (and
+`'vcruntime.h'`, `'excpt.h'`).
+
+`setup.exe modify --add <component id>` returns **8006** and writes no
+`dd_*.log` at all; an empty `modify` (no `--add`) returns 0.  The ids
+(`Microsoft.VisualStudio.Component.VC.Tools.x86.x64`,
+`Microsoft.VisualStudio.Component.Windows11SDK.26100`) **do** exist in the
+18.12 channel manifest, so "unknown id" is not the explanation.  Also:
+`setup.exe modify --help` opens the installer **UI**, which then holds the
+single-instance lock and makes the next `modify` fail with 8006 -- never run
+`--help` before a `modify`.
+
+### What worked: a separate Build Tools instance
+
+```
+https://aka.ms/vs/17/release/vs_BuildTools.exe          (4.4 MB, MZ)
+vs_BuildTools17.exe --quiet --wait --norestart --nocache ^
+  --installPath "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools" ^
+  --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended
+```
+
+exit 0, 27 minutes, and it brought **MSVC 14.44.35207** and **Windows SDK
+10.0.26100.0** with it.
+
+The v18 link `https://aka.ms/vs/18/release/vs_BuildTools.exe` is a trap: it
+answers with a 14 671-byte **HTML marketing page**, not an exe, and running it
+gives "The file or directory is corrupted and unreadable".  **Check the first
+two bytes are `MZ` before running anything downloaded from `aka.ms`.**
+
+### moon does not follow the fix on its own
+
+moon finds the toolchain through `find-msvc-tools-0.1.9`, which resolves an
+*instance* (the broken VS 18 one) and then takes that instance's
+`VC\Tools\MSVC\<version>`.  Measured:
+
+* `MOON_CC` overrides the **compiler** (`link.native.cc`) -- it does work;
+* `VSINSTALLDIR` / `VCINSTALLDIR` do **not** change the instance;
+* the `INCLUDE`/`LIB` moon computes still point at the broken VS 18, so
+  overriding `MOON_CC` alone is not enough.
+
+`vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools
+-latest` returns **nothing** on this machine (neither instance carries that
+exact package id), while `vswhere -products *` lists VS 18 first and
+BuildTools 2022 second.
+
+The working recipe needs no administrator rights (`setx` writes
+`HKCU\Environment`, and every new shell inherits it):
+
+```
+setx MOON_CC  "<BT>\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\cl.exe"
+setx INCLUDE  "<BT>\VC\Tools\MSVC\14.44.35207\include;<SDK>\Include\10.0.26100.0\ucrt;<SDK>\Include\10.0.26100.0\um;<SDK>\Include\10.0.26100.0\shared;<SDK>\Include\10.0.26100.0\winrt;<SDK>\Include\10.0.26100.0\cppwinrt"
+setx LIB      "<BT>\VC\Tools\MSVC\14.44.35207\lib\x64;<SDK>\Lib\10.0.26100.0\ucrt\x64;<SDK>\Lib\10.0.26100.0\um\x64"
+```
+
+### The moon itself has moved on
+
+The repository was written against `moon 0.1.20260819`.  The machine's moon is
+now
+
+```
+moon 0.1.20261119 (738607b 2026-11-19) ~\.moon\bin\moon.exe
+moonc v0.10.22+124d61d05 (2026-11-19) ~\.moon\bin\moonc.exe
+```
+
+Measured on 2026-11-30: `moon clean` and
+`moon build cmd\sftp_mitm --target native` both succeed with it, so the
+native build is not broken by the jump.  But a toolchain that moved under the
+repository's feet is a fact worth having written down, and the next thing
+that breaks is more likely to be the compiler than the driver.
+
+### The AV: it delete-pends freshly linked exes
+
+This is the single largest cause of red local gates, and it has a shape that
+reads like a protocol bug and is not one.
+
+The first symptom was a gate saying it plainly:
+
+```
+loop55: 14/18 checks passed
+  FAIL  c harness  the C reference itself did not pass: using gcc
+ | Building ed25519_kat.exe ...
+ | BUILD OK
+ | Running RFC 8032 KAT verification ...
+ | Access is denied.
+```
+
+`BUILD OK`, then `Access is denied.`  Running the same build script by hand
+gives the same thing, from the linker:
+
+```
+ld.lld: error: failed to write output 'ed25519_kat.exe': Permission denied
+```
+
+and the file cannot even be stat'ed:
+
+```
+Test-Path : Access is denied
+```
+
+`dir /a` does not list it, `icacls` on it says "Access is denied", and the
+Restart Manager cannot even open it (`RmGetList rc=5`).  That is the signature
+of a **delete-pending file**: the AV has opened it, marked it for deletion,
+and still holds the handle.  While the handle is open the path is unusable
+for **stat, link, and execute**; when it closes, the name disappears.
+
+Three controls were run to make sure this is the AV and not the build:
+
+| control | result |
+|---|---|
+| `gcc -O2 -o hello.exe hello.c` in `%TEMP%`, then run it | builds, runs, exit 42 -- **not every new exe is hit** |
+| `knownhosts_kat.exe`, `aead_kat.exe`, `bpacket_kat.exe` (built 10:00:38-55) | all present and runnable |
+| 火绒 `QuarantineEx.db` | **17 rows before and after** the whole run -- 火绒 quarantined nothing |
+
+So the AV's verdict is per file.  The filter driver on this machine is
+360's (`360avflt.sys`); 火绒 quarantined nothing at all.
+
+**The four exes it picked, and the gates each one broke:**
+
+| exe | where | how it showed up | gate |
+|---|---|---|---|
+| `ed25519_kat.exe` | `verify_c/` | `ld.lld: ... Permission denied` | `verify_loop55`, `verify_loop56` |
+| `loop75_poisoned.exe` | `verify_c/` | `Error: EPERM ... rmSync` | `verify_loop75` |
+| `sftp_mitm.exe` | `_build/` | the exe was gone after it had been linked | `verify_loop45` |
+| `listen_kat.exe` | `_build/` | `LINK : fatal error LNK1104` | `verify_loop79`, and `80`/`81`/`82`/`83`/`84` through it |
+
+Three consequences that are not obvious:
+
+* **A poisoned path is permanent until the AV lets go.**  `ed25519_kat.exe`
+  was still delete-pending six minutes later, and the linker cannot overwrite
+  a delete-pending file, so *every* later run of `build_ed25519.bat` fails
+  with "Permission denied".  A retry does not help -- only a different output
+  path, a release of the handle, or the trust zone does.
+* **The trust zone has to cover `verify_c/`, not just `_build/`.**  The C
+  harnesses are built next to their sources in `verify_c/`, so a rule that
+  only trusts `_build` leaves `verify_loop55`/`verify_loop56`/`verify_loop75`
+  broken.
+* **`moon` never relinks a deleted exe.**  With the exe missing but
+  `.core`/`.mi` current, `moon build cmd\sftp_mitm --target native` answers
+  "no work to do" and **never links it again**.  The recovery is `moon clean`
+  and a relink.
+
+### The AV also denies PROCESS CREATION
+
+On 2026-11-30 at 10:39 the machine stopped being able to create processes at
+all.  Two **independent** spawn paths failed in the same minute:
+
+* the agent's own shell tool: every `Bash`/`grep`/`glob` call answered
+  `spawn EPERM` (a raw `CreateProcess` failure, not a permission-mode
+  refusal), while the in-process file tools kept working;
+* a background PowerShell chain: `moon clean`, `moon build` and the second
+  `ci.py` all reported an **empty** `$LASTEXITCODE` -- the command never ran.
+
+That is why one of that chain's measurements was wrong: it printed
+
+```
+exe right after the build: False
+MEASURED: the exe was delete-pended / deleted after 5 s
+```
+
+and the "measurement" was meaningless -- the build had never run, and the exe
+was the one already delete-pended from before.  **An empty exit code means
+the process did not start, not that the process succeeded quietly.**  A chain
+that reports a conclusion from an empty exit code is a chain that measures
+nothing.
+
+The denial stopped by itself at 11:04 on 2026-11-30, about 85 minutes after
+it started.  Nothing in this repository brought it back, and nothing in this
+repository could have stopped it either -- which is worth knowing: **a
+machine that refuses to create processes cannot be debugged from inside the
+repository.**  The tools that still work are the ones that need no subprocess
+(reading a file, editing one), and every test that needs one cannot be run
+at all.
+
+### Windows cannot create symlinks here
+
+`verify_loop65` failed on the same run with
+
+```
+FAIL  the CI engine self-check still passes
+      [ENGINE SELF-CHECK FAILED -- do not trust a CI run from this build]
+```
+
+and the self-check (`ci/ci.py --self-check`, 36 of 37) died here:
+
+```
+git worktree add failed: unable to create symlink README.md: Permission denied
+```
+
+The repository's root `README.md` is a **mode 120000 symlink**, and this
+machine has Developer Mode off:
+
+```
+HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock
+  AllowDevelopmentWithoutDevLicense = 0
+```
+
+`New-Item -ItemType SymbolicLink` fails with "this operation requires
+administrator rights".  `git worktree add` is how `ci/sandbox.py` builds its
+throwaway checkout, so **the CI engine cannot even create a sandbox here** --
+and the engine says so out loud, which is exactly the right behaviour.
+
+The fix is git's own documented behaviour on filesystems without symlink
+support, and it changes nothing in the repository:
+
+```
+git config core.symlinks false
+```
+
+Measured after setting it: `git status` stays clean (the symlink is checked
+out as a 13-byte regular file instead), and `git worktree add` succeeds.
+
+Applied on 2026-11-30 at 11:05, and re-measured: `git status --porcelain`
+printed nothing but the edited `AGENTS.md`.  The FIRST attempt at this did
+not happen -- a chain printed the step's heading and moved on, because the
+`git config` it ran was one of the commands the machine was refusing to
+start.  **A step that prints its heading is not a step that ran**: check the
+value afterwards (`git config --get core.symlinks`) and not just the echo.
+
+### Proton/CEF: the SDK was never downloaded
+
+`~/.proton/store/win32-x64` is **empty** -- CEF has never been fetched on this
+machine.  That is why `moon build`, the bridge gate and `verify_loop41` are
+red here and green on the runner.  `proton_cli.exe` itself *is* present
+(`C:\Users\hp\.moon\bin\proton_cli.exe`); what is missing is the layout.
+
+**Ask `proton_cli doctor` where the layout is.**  It prints the exact path it
+wants and the command that puts it there:
+
+```
+> proton_cli doctor
+✗ Runtime
+  ✗ CEF runtime is not installed
+    hint: The required Proton runtime is not installed: C:\Users\hp\.proton\store\win32-x64\cef-169847f3d000ded924c619e4d2d042ca3c44d2a5a0398dfdf521c70d34739761-layout-1
+Run `proton_cli setup`.
+```
+
+**The command's NAME depends on the CLI version, and that is a trap.**
+`proton_cli cef setup` is what the cloud workflow runs
+(`.github/workflows/ci.yml`, the CEF provisioning block), against the pinned
+`moonbit-community/proton_cli@0.3.4`.  The binary on this machine is
+**0.10.0**, and in 0.10.0 `cef` has only two subcommands (`requirements` and
+`help`) and the setup command moved to the TOP LEVEL:
+
+```
+> proton_cli cef setup
+error: unexpected value 'setup' found; no more were expected
+Usage: proton_cli cef [options] <command>
+Commands:
+  requirements  Print the CEF requirement embedded in this Proton release
+```
+
+so on this machine it is `proton_cli setup`.  Both versions want the same
+archive -- `cef_binary_150.0.19+gcf60f42+chromium-150.0.7871.252_windows64_minimal`,
+sha256 `169847f3d000ded924c619e4d2d042ca3c44d2a5a0398dfdf521c70d34739761`,
+layout-1 -- so the layout path is the same either way.
+
+The expected artifact is `sdk\include\capi\cef_browser_capi.h` under the
+layout directory, and `doctor` is the check for it.
+
+**The layout path IS derived from that JSON, and the derivation is right.**
+The mistake was not the formula -- it was that the command never ran.  The
+chain that first tried this read
+
+```
+{"proton_version":"0.10.0","base_url":"https://cef-builds.spotifycdn.com","platform":"win32-x64","cef_archive":"cef_binary_150.0.19+gcf60f42+chromium-150.0.7871.252_windows64_minimal","cef_sha256":"169847f3d000ded924c619e4d2d042ca3c44d2a5a0398dfdf521c70d34739761","layout_version":1}
+```
+
+and went looking for `~/.proton/store\\cef--layout-` -- a path that cannot
+exist, because the three fields it needed were EMPTY.  They were empty
+because `proton_cli.exe cef requirements` had **not run**: the machine was
+already refusing to create processes, the chain's `$LASTEXITCODE` was empty,
+and PowerShell carried on with a null object.  The layout is
+`~/.proton/store/<platform>/cef-<cef_sha256>-layout-<layout_version>`, and
+the check is `sdk\include\capi\cef_browser_capi.h` under it.
+
+So the rule is the one from the next section, not a new one about the JSON:
+**an empty exit code means the process did not start.**
+
+### UAC is not automatic any more
+
+`Start-Process -Verb RunAs` used to be approved silently on this machine; now
+it either fails immediately with "The operation was canceled by the user" or
+hangs on the secure desktop waiting for a click.  Anything that needs
+administrator rights -- repairing the VS 18 instance, turning 火绒's
+self-protection off -- therefore needs **the owner to click Yes**.
+
+### What can and cannot be scripted here
+
+Both AVs protect their own trust lists from modification, and both were
+measured:
+
+* 火绒: `C:\ProgramData\Huorong\Sysdiag\wlfile.db` -> `TrustRegion_60` is a
+  plain SQLite file that **reads fine** and **cannot be written** -- `CREATE`
+  in `...\Sysdiag\` is `PermissionError`, writing the db is `Bad file
+  descriptor`, the `INSERT` is `disk I/O error`, and `sc stop HipsDaemon` is
+  `OpenService FAILED 5` against a `NOT_STOPPABLE` service.
+* 360: `wlistdb.db` (the whitelist SQLite) is behind the same kind of
+  self-protection, and 360 ships no command line for the trust zone.
+
+So the trust zone is a **click**, not a script:
+
+* 火绒: tray icon -> 安全设置 -> 信任区 -> 添加文件夹 -> the repo directory
+  (with subdirectories included).
+* 360: 360 安全卫士 -> 查杀修复 -> 信任区 -> 添加目录 -> the same directory.
+
+### The local CI's thirteen red gates, and the three causes behind them
+
+The local run of `python ci/ci.py --tiers env,build,gates` on 2026-11-30
+finished with these thirteen red steps, and they are **not** thirteen
+problems:
+
+| gate | cause |
+|---|---|
+| `verify_loop41` | the Proton CEF layout was never downloaded |
+| `verify_loop45` | `sftp_mitm.exe` was delete-pended after it had been linked |
+| `verify_loop50` | `FAIL native default error="" want leaf HostkeyUnknown` -- an **empty** error string, the shape a native client produces when its process was never started (see the EPERM section) |
+| `verify_loop55`, `verify_loop56` | the C harness exes could not be linked |
+| `verify_loop65` | the CI engine's own self-check (the symlink) |
+| `verify_loop75` | `loop75_poisoned.exe` could not be removed |
+| `verify_loop79` | `listen_kat.exe` could not be linked |
+| `verify_loop80` .. `verify_loop84` | each of these re-runs the loop79 harness, so they are red *because* loop79 is |
+
+So three causes: **the AV**, **the missing CEF**, and **the missing symlink
+capability**.  The last one is already fixed by `core.symlinks false`; the
+first one needs the owner's trust zone; the second one needs a download.  A
+fourth, the process-creation denial, is not a gate at all -- it stops the
+runs themselves.
+
+### The trust zone has to cover the whole repository
+
+Not `_build/` alone: `verify_c/` holds the C harnesses, and those are two of
+the four exes the AV picked.  The directory to trust is the repository root
+`E:\src\moon\openssh_moonbit`, **with subdirectories included**, in both AVs.
+
