@@ -382,6 +382,10 @@ def env_steps():
              detail_from=re.compile(r"^v\d")),
         Step("env", "python version", ["cmd", "/c", "python", "--version"],
              timeout=120, detail_from=re.compile(r"^Python\s+\d")),
+        # Loop #105: pull all dependencies to their latest versions before
+        # building.  This catches "the dependency moved and broke us" early,
+        # not after a 40-minute gate run.
+        Step("env", "moon update", ["cmd", "/c", "moon", "update"], timeout=300),
     ]
 
 

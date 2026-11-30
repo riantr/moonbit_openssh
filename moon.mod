@@ -11,7 +11,7 @@
 
 name = "riantr/moonbit_openssh"
 
-version = "0.2.0"
+version = "0.2.1"
 
 readme = "README.mbt.md"
 
@@ -32,15 +32,15 @@ import {
   // number that wins was 0.22.4 either way.
   "moonbitlang/async@0.22.4",
   "moonbit-community/sqlite3@0.2.2",
-  "moonbit-community/proton@0.3.4",
+  "moonbit-community/proton@0.10.1",
   // `proton_contract` is imported directly by cmd/proton_gui for the
   // Command[Request, Response] descriptors.  It is a transitive dependency of
   // `proton`, but "the module is in the global environment" is not the same as
   // "this module may import it" -- moon requires the direct edge here.  Pinned
-  // to the same 0.3.4 the rest of the Proton packages are, because the two
+  // to the same 0.10.1 the rest of the Proton packages are, because the two
   // share the ContractRoute values and a version skew would silently change
   // the `app:<name>` transport names.
-  "moonbit-community/proton_contract@0.3.4",
+  "moonbit-community/proton_contract@0.10.1",
   // Loop #98: `tonyfettes/xlog` is a TRANSITIVE dependency (proton 0.3.4 asks
   // for 0.4.2), and 0.4.2 no longer compiles: it calls `impl`-defined
   // methods directly (`self.level.to_string()`), which the compiler of
