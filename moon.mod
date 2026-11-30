@@ -11,7 +11,7 @@
 
 name = "riantr/moonbit_openssh"
 
-version = "0.2.1"
+version = "0.2.2"
 
 readme = "README.mbt.md"
 
@@ -55,4 +55,5 @@ import {
   // this direct edge is what raises xlog; proton 0.3.4 keeps its own pin and
   // its CEF requirement unchanged.
   "tonyfettes/xlog@0.5.1",
+  "moonbit-community/rabbita@0.17.2",
 }

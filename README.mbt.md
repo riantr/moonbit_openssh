@@ -10,6 +10,9 @@ the OpenSSH certificate format, and the connection protocol that runs a
 channel. The only dependency that carries weight is `moonbitlang/async`, for
 filesystem and socket syscalls. `moonbit-community/proton*` is used by
 `cmd/proton_gui` only -- no package under `src/` may import it.
+`moonbit-community/rabbita` provides the incremental HTML rendering for the
+GUI's fault-injection console: `Val[Html]` components with `create_state`,
+`create_resource`, `Val::switch`, and `Val::assoc` for incremental updates.
 
 - **Branch of record:** `loop41-m2-fault-console` (currently at Loop #104)
 - **Loop history and every design decision:** [`AGENTS.md`](AGENTS.md) -- read
