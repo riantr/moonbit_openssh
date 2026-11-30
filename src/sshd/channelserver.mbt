@@ -114,6 +114,254 @@ pub fn CommandRunner::make(run_fn : (String) -> CommandResult) -> CommandRunner 
 }
 
 ///|
+/// The terminal a peer asked for.
+///
+/// RFC 4254 §6.2 -- the `pty-req` payload, after the common request prefix:
+///
+///     string  TERM
+///     uint32  terminal width  (COLUMNS)
+///     uint32  terminal height (ROWS)
+///     uint32  terminal width  (pixels)
+///     uint32  terminal height (pixels)
+///     string  modes
+///
+/// The order is WIDTH BEFORE HEIGHT.  The client's
+/// `channel_pty_req_payload` writes it that way (`src/channel/channel.mbt:589`)
+/// and the real server reads it that way (`session.c:1872`).  A server that
+/// read it the other way round would get a transposed terminal -- which is
+/// still a legal terminal, which is why it is easy to miss.
+///
+/// Measured on this machine against the real `sshd`: a `pty-req` for 132
+/// columns and 43 rows produced
+/// `conhost.exe --headless --width 132 --height 43`, so the width really is
+/// the width and the height really is the height.
+pub struct PtySpec {
+  /// The terminal type the peer asked for ("xterm", "vt100", ...).
+  term : String
+  /// The width in COLUMNS.
+  cols : Int32
+  /// The height in ROWS.
+  rows : Int32
+  /// The width in pixels, or 0.
+  pixel_width : Int32
+  /// The height in pixels, or 0.
+  pixel_height : Int32
+}
+
+///|
+/// Build a `PtySpec`.
+pub fn PtySpec::make(
+  term : String,
+  cols : Int32,
+  rows : Int32,
+  pixel_width : Int32,
+  pixel_height : Int32,
+) -> PtySpec {
+  {
+    term: term,
+    cols: cols,
+    rows: rows,
+    pixel_width: pixel_width,
+    pixel_height: pixel_height,
+  }
+}
+
+///|
+/// Read the `pty-req` payload.
+///
+/// `extra` is everything after the common CHANNEL_REQUEST prefix.  The modes
+/// string is read and thrown away -- this server has nothing to do with it
+/// yet -- but it IS consumed, so a peer that sent more bytes than the payload
+/// has is not silently accepted.
+pub fn sd_parse_pty_req(extra : FixedArray[Byte]) -> PtySpec? {
+  let (term_b, off1) = match sd_read_string(extra, 0) {
+    None => return None
+    Some(v) => v
+  }
+  let cols = match sd_read_u32(extra, off1) {
+    None => return None
+    Some(v) => v
+  }
+  let rows = match sd_read_u32(extra, off1 + 4) {
+    None => return None
+    Some(v) => v
+  }
+  let pw = match sd_read_u32(extra, off1 + 8) {
+    None => return None
+    Some(v) => v
+  }
+  let ph = match sd_read_u32(extra, off1 + 12) {
+    None => return None
+    Some(v) => v
+  }
+  let _modes = match sd_read_string(extra, off1 + 16) {
+    None => return None
+    Some(v) => v
+  }
+  Some({
+    term: sd_bytes_to_string(term_b),
+    cols: cols.reinterpret_as_int(),
+    rows: rows.reinterpret_as_int(),
+    pixel_width: pw.reinterpret_as_int(),
+    pixel_height: ph.reinterpret_as_int(),
+  })
+}
+
+///|
+/// The size a `window-change` carries.
+///
+/// RFC 4254 §6.7 -- four u32s and NO modes string:
+///
+///     uint32  columns
+///     uint32  rows
+///     uint32  pixel width
+///     uint32  pixel height
+///
+/// The real server reads the four and then the end of the packet, so a modes
+/// string here would be a protocol error.
+pub struct WindowSize {
+  /// The new width in COLUMNS.
+  cols : Int32
+  /// The new height in ROWS.
+  rows : Int32
+  /// The new width in pixels, or 0.
+  pixel_width : Int32
+  /// The new height in pixels, or 0.
+  pixel_height : Int32
+}
+
+///|
+/// Build a `WindowSize`.
+pub fn WindowSize::make(
+  cols : Int32,
+  rows : Int32,
+  pixel_width : Int32,
+  pixel_height : Int32,
+) -> WindowSize {
+  {
+    cols: cols,
+    rows: rows,
+    pixel_width: pixel_width,
+    pixel_height: pixel_height,
+  }
+}
+
+///|
+/// Read a `window-change` payload.
+pub fn sd_parse_window_change(extra : FixedArray[Byte]) -> WindowSize? {
+  let cols = match sd_read_u32(extra, 0) {
+    None => return None
+    Some(v) => v
+  }
+  let rows = match sd_read_u32(extra, 4) {
+    None => return None
+    Some(v) => v
+  }
+  let pw = match sd_read_u32(extra, 8) {
+    None => return None
+    Some(v) => v
+  }
+  let ph = match sd_read_u32(extra, 12) {
+    None => return None
+    Some(v) => v
+  }
+  Some({
+    cols: cols.reinterpret_as_int(),
+    rows: rows.reinterpret_as_int(),
+    pixel_width: pw.reinterpret_as_int(),
+    pixel_height: ph.reinterpret_as_int(),
+  })
+}
+
+///|
+/// The shell the driver runs, as the state machine sees it.
+///
+/// The same problem `CommandRunner` solves, one shape different: a command
+/// runs to completion and hands back two finished buffers, while a shell is
+/// ALIVE and its bytes have to move in BOTH directions while it is alive.
+pub struct ShellHandle {
+  /// Write bytes to the shell's standard input.
+  write_fn : (FixedArray[Byte]) -> Unit
+  /// Close the shell's standard input, so the child sees end of input.
+  close_input_fn : () -> Unit
+  /// Take whatever the shell has produced since the last call.
+  ///
+  /// An EMPTY array means "nothing right now" and NOT "the shell ended" --
+  /// the shell's end is `exit_fn`.  There is only ONE stream because a pty
+  /// merges the child's two, which is what the real server does and what the
+  /// measured wire traffic showed: a pty session carries no
+  /// CHANNEL_EXTENDED_DATA at all.
+  take_output_fn : () -> FixedArray[Byte]
+  /// Whether the shell has exited, and with what status.  None = still running.
+  exit_fn : () -> Int32?
+}
+
+///|
+/// Build a `ShellHandle`.
+pub fn ShellHandle::make(
+  write_fn : (FixedArray[Byte]) -> Unit,
+  close_input_fn : () -> Unit,
+  take_output_fn : () -> FixedArray[Byte],
+  exit_fn : () -> Int32?,
+) -> ShellHandle {
+  {
+    write_fn: write_fn,
+    close_input_fn: close_input_fn,
+    take_output_fn: take_output_fn,
+    exit_fn: exit_fn,
+  }
+}
+
+///|
+/// The driver that starts shells.
+///
+/// `start_fn` starts the login shell with the terminal the peer asked for
+/// (None when the peer asked for no pty).  `wait_fn` is the piece that makes
+/// an interactive shell possible at all: it has to say "the peer's socket has
+/// something" AND "the shell has produced something" without blocking on one
+/// of them, because the peer is waiting for the shell and the shell is
+/// waiting for the peer.
+pub struct ShellProvider {
+  /// Start the login shell with the given terminal.
+  start_fn : (PtySpec?) -> ShellHandle?
+  /// Wait until something happens, and say what.
+  ///
+  /// The answer is a bitmask: SHELL_READY_PEER_INPUT when the peer's socket
+  /// has something, SHELL_READY_OUTPUT when the shell has produced something,
+  /// SHELL_READY_EXITED when the shell is gone, and 0 when the timeout passed
+  /// with nothing happening.
+  wait_fn : (Int32) -> Int32
+}
+
+///|
+/// Build a `ShellProvider`.
+pub fn ShellProvider::make(
+  start_fn : (PtySpec?) -> ShellHandle?,
+  wait_fn : (Int32) -> Int32,
+) -> ShellProvider {
+  { start_fn: start_fn, wait_fn: wait_fn, }
+}
+
+///|
+/// The peer's socket has something.
+pub const SHELL_READY_PEER_INPUT : Int32 = 1
+
+///|
+/// The shell has produced something.
+pub const SHELL_READY_OUTPUT : Int32 = 2
+
+///|
+/// The shell has exited.
+pub const SHELL_READY_EXITED : Int32 = 4
+
+///|
+/// How long the shell loop waits for something to happen before it looks again.
+///
+/// Short enough that a prompt feels immediate, long enough that an idle
+/// session does not spin.
+pub const SHELL_POLL_MS : Int32 = 50
+
+///|
 /// The filesystem and the clock the SFTP subsystem answers with.
 ///
 /// The same problem `CommandRunner` solves, one layer down: the server does
@@ -164,6 +412,12 @@ pub struct ChannelReport {
   peer_channel : UInt32
   /// The command that was run, or "" if none was.
   mut command : String
+  /// The width of the terminal the peer asked for, in COLUMNS, or 0.
+  mut pty_cols : Int32
+  /// The height of the terminal the peer asked for, in ROWS, or 0.
+  mut pty_rows : Int32
+  /// Why the protocol ended the session, or "".
+  mut protocol_error : String
   /// The command's exit status, or -1 if none ran.
   mut exit_status : Int32
   /// How many bytes of stdout were sent.
@@ -403,6 +657,283 @@ pub fn sd_extended_data_payload(
 /// CHANNEL_SUCCESS, CHANNEL_FAILURE, CHANNEL_EOF and CHANNEL_CLOSE.
 pub fn sd_bare_payload(peer_channel : UInt32) -> FixedArray[Byte] {
   @sshwire.write_u32(peer_channel)
+}
+
+///|
+/// The SSH_MSG_DISCONNECT payload.
+///
+/// RFC 4253 §11.1:
+///
+///     uint32  reason code
+///     string  description
+///     string  language tag
+///
+/// THREE fields, and the language tag is present and empty -- the same shape
+/// as the CHANNEL_OPEN_FAILURE payload, for the same reason: leaving the tag
+/// out makes the peer read the next packet's bytes as the tag.
+pub fn sd_disconnect_payload(
+  reason : UInt32,
+  description : String,
+) -> FixedArray[Byte] {
+  sd_cat2(
+    @sshwire.write_u32(reason),
+    sd_cat2(
+      @sshwire.write_ssh_string(sd_ascii(description)),
+      @sshwire.write_ssh_string(FixedArray::make(0, b'\x00')),
+    ),
+  )
+}
+
+///|
+/// Reason code 2: the packet was not allowed by the protocol.
+///
+/// RFC 4253 §11.1 calls it `SSH2_DISCONNECT_PROTOCOL_ERROR`.
+pub const DISCONNECT_PROTOCOL_ERROR : UInt32 = 2U
+
+///|
+/// How a shell session ends.
+///
+/// The peer closing and the shell ending are two different closings, and the
+/// difference is a packet the peer either expects or does not.  The same
+/// question is asked about a forward, and `sd_forward_close_plan` answers it
+/// there; this is the shell's answer.
+pub(all) enum ShellClose {
+  /// The peer closed: answer with a CLOSE and nothing else.
+  AnswerClose
+  /// The shell ended: our EOF, then the exit status, then the CLOSE.
+  EofThenClose
+}
+
+///|
+/// Decide how a shell session ends.
+///
+/// The peer closed first: the channel is over, and an EOF and an exit-status
+/// after the peer's CLOSE are packets the peer is not expecting.
+///
+/// The shell ended first: our EOF comes BEFORE the exit status, because the
+/// exit status is a request and not a byte of output, and a client that waits
+/// for the status before it reads the data deadlocks.
+pub fn sd_shell_close_plan(peer_closed : Bool) -> ShellClose {
+  if peer_closed {
+    ShellClose::AnswerClose
+  } else {
+    ShellClose::EofThenClose
+  }
+}
+
+///|
+/// What the shell session did on the channel.
+pub(all) struct ShellOutcome {
+  /// How many bytes of the shell's output were sent to the peer.
+  mut bytes_sent : Int32
+  /// The shell's exit status.
+  mut exit_status : Int32
+  /// Whether the peer's CHANNEL_CLOSE was read.
+  mut peer_closed : Bool
+  /// How much of the peer's window is left.
+  mut window_left : UInt32
+}
+
+///|
+/// Run the login shell on this channel until the peer or the shell is done.
+///
+/// The shape is the SFTP loop's, and the difference is what happens BETWEEN
+/// two packets: here the shell is ALIVE, and its output has to reach the peer
+/// without the peer having said anything.
+///
+/// That is why this loop cannot simply "read one packet, act on it".  The peer
+/// is waiting for the shell's answer and the shell is waiting for the peer's
+/// next command, so a loop that only wakes up on the peer's packets
+/// deadlocks at the first prompt.  The driver's `wait_fn` is what breaks the
+/// deadlock: it says which of the two has something.
+fn[T : @transport.Transport] sd_shell_loop(
+  conn : T,
+  counters : WireCounters,
+  send_ctx : @bpacket.SendCtx,
+  recv_ctx : @bpacket.RecvCtx,
+  peer_channel : UInt32,
+  peer_window_in : UInt32,
+  peer_max_packet : UInt32,
+  provider : ShellProvider,
+  handle : ShellHandle,
+) -> ShellOutcome {
+  let mut peer_window = peer_window_in
+  let mut out : Array[Byte] = []
+  let mut out_off = 0
+  let outcome = {
+    bytes_sent: 0,
+    exit_status: -1,
+    peer_closed: false,
+    window_left: peer_window,
+  }
+  let mut shell_done = false
+  let mut done = false
+  while !done {
+    // ---- wait for something to happen ----
+    //
+    // The wait comes FIRST, because the loop's job is to answer the peer's
+    // next move with the shell's latest words, and the shell's latest words
+    // are what the wait is waiting for.  A loop that read the peer first and
+    // looked at the shell afterwards holds a prompt back by one turn.
+    let mask = (provider.wait_fn)(SHELL_POLL_MS)
+    // ---- take what the shell produced ----
+    //
+    // The handle's contract is that this never blocks: it hands over what has
+    // been buffered and returns an empty array when there is nothing.  The
+    // BLOCKING read happens in the driver's wait, where it belongs, because
+    // that is the one place that knows the child has something to say.
+    let chunk = (handle.take_output_fn)()
+    if chunk.length() > 0 {
+      for i in 0..<chunk.length() {
+        out.push(chunk[i])
+      }
+    }
+    // ---- has the shell ended? ----
+    if !shell_done {
+      match (handle.exit_fn)() {
+        Some(code) => {
+          shell_done = true
+          outcome.exit_status = code
+        }
+        None => ()
+      }
+    }
+    // ---- read the peer's next packet ----
+    if (mask & SHELL_READY_PEER_INPUT) != 0 {
+      match sd_recv_packet(conn, counters, recv_ctx) {
+        Closed => done = true
+        BadPacket(_) => done = true
+        Packet(t, payload) => {
+          if t == @sshwire.SSH_MSG_CHANNEL_DATA {
+            // `uint32 recipient channel || string data`
+            let data = match sd_read_string(payload, 4) {
+              None => FixedArray::make(0, b'\x00')
+              Some((b, _)) => b
+            }
+            (handle.write_fn)(data)
+          } else if t == @sshwire.SSH_MSG_CHANNEL_EOF {
+            // The peer will send no more input, so the shell sees end of
+            // input.
+            (handle.close_input_fn)()
+          } else if t == @sshwire.SSH_MSG_CHANNEL_CLOSE {
+            outcome.peer_closed = true
+            done = true
+          } else if t == @sshwire.SSH_MSG_CHANNEL_WINDOW_ADJUST {
+            match sd_read_u32(payload, 4) {
+              None => ()
+              Some(n) => peer_window = peer_window + n
+            }
+          } else {
+            ()
+          }
+        }
+      }
+    }
+    // ---- send what is waiting, as far as the window allows ----
+    //
+    // AFTER the shell's words have been collected, so that a word the shell
+    // produced in this turn goes out in this turn and not in the next one.
+    while out_off < out.length() {
+      let room = sd_chunk_size(peer_window, peer_max_packet)
+      if room <= 0 {
+        // The window is empty.  The peer has to send a WINDOW_ADJUST before
+        // anything more can go out, and the read above is where that arrives.
+        break
+      }
+      let avail = out.length() - out_off
+      let take = if avail < room { avail } else { room }
+      let piece : FixedArray[Byte] = FixedArray::make(take, b'\x00')
+      for i in 0..<take {
+        piece[i] = out[out_off + i]
+      }
+      if !sd_send_packet(
+          conn,
+          counters,
+          send_ctx,
+          @sshwire.SSH_MSG_CHANNEL_DATA,
+          sd_data_payload(peer_channel, piece),
+        ) {
+        done = true
+        break
+      }
+      peer_window = peer_window - take.reinterpret_as_uint()
+      outcome.bytes_sent = outcome.bytes_sent + take
+      out_off = out_off + take
+    }
+    if done {
+      break
+    }
+    if out_off >= out.length() {
+      out = []
+      out_off = 0
+    }
+    // The shell is gone AND everything it said has gone out.  Anything else
+    // and the session ends with the shell's last words still in the buffer.
+    if shell_done && out_off >= out.length() {
+      break
+    }
+  }
+  // ---- the end of the session ----
+  //
+  // The same shape the SFTP loop and the forward use, and the same decision
+  // function idea: the peer closing first and the shell ending first are two
+  // different closings.
+  match sd_shell_close_plan(outcome.peer_closed) {
+    ShellClose::AnswerClose => {
+      let _ = sd_send_packet(
+        conn,
+        counters,
+        send_ctx,
+        @sshwire.SSH_MSG_CHANNEL_CLOSE,
+        sd_bare_payload(peer_channel),
+      )
+    }
+    ShellClose::EofThenClose => {
+      let _ = sd_send_packet(
+        conn,
+        counters,
+        send_ctx,
+        @sshwire.SSH_MSG_CHANNEL_EOF,
+        sd_bare_payload(peer_channel),
+      )
+      let _ = sd_send_packet(
+        conn,
+        counters,
+        send_ctx,
+        @sshwire.SSH_MSG_CHANNEL_REQUEST,
+        sd_exit_status_payload(peer_channel, outcome.exit_status),
+      )
+      let _ = sd_send_packet(
+        conn,
+        counters,
+        send_ctx,
+        @sshwire.SSH_MSG_CHANNEL_CLOSE,
+        sd_bare_payload(peer_channel),
+      )
+      // ---- wait for the peer's CLOSE ----
+      //
+      // The same drain the exec path has, for the same reason: the client
+      // answers our CLOSE with its own, and closing the socket while that
+      // answer is in flight turns the close into a TCP RESET, which throws
+      // away whatever the peer has not read yet -- including the exit status
+      // we just sent.
+      let mut drain = 0
+      while drain < 64 {
+        drain = drain + 1
+        match sd_recv_packet(conn, counters, recv_ctx) {
+          Closed => break
+          BadPacket(_) => break
+          Packet(t, _) =>
+            if t == @sshwire.SSH_MSG_CHANNEL_CLOSE {
+              outcome.peer_closed = true
+              break
+            }
+        }
+      }
+    }
+  }
+  outcome.window_left = peer_window
+  outcome
 }
 
 ///|
@@ -847,10 +1378,14 @@ pub fn[T : @transport.Transport, U] serve_channels(
   sftp : SftpProvider?,
   forward : ForwardProvider[U]?,
   remote : RemoteForwardProvider[U]?,
+  shell : ShellProvider?,
 ) -> ChannelReport {
   let report = {
     peer_channel: 0U,
     command: "",
+    pty_cols: 0,
+    pty_rows: 0,
+    protocol_error: "",
     exit_status: -1,
     stdout_bytes: 0,
     stderr_bytes: 0,
@@ -1157,6 +1692,9 @@ pub fn[T : @transport.Transport, U] serve_channels(
   // The listening socket, when there is one, and the address and port it is
   // really on (the peer may have asked for port 0 and let the server pick).
   let mut rounds = 0
+  // The terminal the peer asked for, and whether it has already asked.
+  let mut pty : PtySpec? = None
+  let mut pty_requested = false
   while rounds < 4096 {
     // ---- wait for the SSH connection or the listener ----
     //
@@ -1335,10 +1873,147 @@ pub fn[T : @transport.Transport, U] serve_channels(
           report.peer_closed = outcome.peer_closed
           break
         }
+        if req.request_type == "pty-req" {
+          // A SECOND pty-req ends the CONNECTION, not the channel.
+          //
+          // Measured against the real server on this machine:
+          //
+          //   debug1: session_input_channel_req: session 0 req pty-req
+          //   Disconnecting 127.0.0.1 port 57116: Protocol error: you already have a pty.
+          //
+          // The real server does not answer CHANNEL_FAILURE; it drops the
+          // connection.  A server that "refused politely" would be green
+          // against a gate that only looks for a refusal, and wrong against a
+          // peer that expects the connection to die.
+          if pty_requested {
+            let _ = sd_send_packet(
+              conn,
+              counters,
+              send_ctx,
+              @sshwire.SSH_MSG_DISCONNECT,
+              sd_disconnect_payload(
+                DISCONNECT_PROTOCOL_ERROR,
+                "you already have a pty.",
+              ),
+            )
+            report.protocol_error = "you already have a pty."
+            break
+          }
+          let spec = match sd_parse_pty_req(req.extra) {
+            None => break
+            Some(v) => v
+          }
+          pty = Some(spec)
+          pty_requested = true
+          report.pty_cols = spec.cols
+          report.pty_rows = spec.rows
+          if req.want_reply {
+            let _ = sd_send_packet(
+              conn,
+              counters,
+              send_ctx,
+              @sshwire.SSH_MSG_CHANNEL_SUCCESS,
+              sd_bare_payload(peer_channel),
+            )
+          }
+          continue
+        }
+        if req.request_type == "window-change" {
+          match sd_parse_window_change(req.extra) {
+            None => break
+            Some(size) =>
+              match pty {
+                Some(p) =>
+                  pty = Some({
+                    term: p.term,
+                    cols: size.cols,
+                    rows: size.rows,
+                    pixel_width: size.pixel_width,
+                    pixel_height: size.pixel_height,
+                  })
+                None => ()
+              }
+          }
+          // The real client sends window-change with want_reply=FALSE and gets
+          // nothing back; a peer that set want_reply=TRUE gets
+          // CHANNEL_SUCCESS.  Measured: the server logged
+          // `request window-change reply 1` and then `send packet: type 99`.
+          if req.want_reply {
+            let _ = sd_send_packet(
+              conn,
+              counters,
+              send_ctx,
+              @sshwire.SSH_MSG_CHANNEL_SUCCESS,
+              sd_bare_payload(peer_channel),
+            )
+          }
+          continue
+        }
+        if req.request_type == "shell" {
+          let provider = match shell {
+            None => {
+              // This server was started without a shell driver.  Saying so is
+              // better than answering SUCCESS and then not answering a single
+              // packet.
+              if req.want_reply {
+                let _ = sd_send_packet(
+                  conn,
+                  counters,
+                  send_ctx,
+                  @sshwire.SSH_MSG_CHANNEL_FAILURE,
+                  sd_bare_payload(peer_channel),
+                )
+              }
+              continue
+            }
+            Some(p) => p
+          }
+          let handle = match (provider.start_fn)(pty) {
+            None => {
+              if req.want_reply {
+                let _ = sd_send_packet(
+                  conn,
+                  counters,
+                  send_ctx,
+                  @sshwire.SSH_MSG_CHANNEL_FAILURE,
+                  sd_bare_payload(peer_channel),
+                )
+              }
+              continue
+            }
+            Some(h) => h
+          }
+          if req.want_reply {
+            let _ = sd_send_packet(
+              conn,
+              counters,
+              send_ctx,
+              @sshwire.SSH_MSG_CHANNEL_SUCCESS,
+              sd_bare_payload(peer_channel),
+            )
+          }
+          // The shell owns the channel from here on.
+          let outcome = sd_shell_loop(
+            conn,
+            counters,
+            send_ctx,
+            recv_ctx,
+            peer_channel,
+            peer_window,
+            peer_max_packet,
+            provider,
+            handle,
+          )
+          peer_window = outcome.window_left
+          report.command = "shell"
+          report.stdout_bytes = outcome.bytes_sent
+          report.exit_status = outcome.exit_status
+          report.peer_closed = outcome.peer_closed
+          break
+        }
         if req.request_type != "exec" {
-          // `shell`, `pty-req` and anything else: this server does not do
-          // them yet, and saying so is better than accepting and then doing
-          // nothing.
+          // Any other request type: this server does not do it, and saying so
+          // is better than accepting and then doing nothing.
           if req.want_reply {
             let _ = sd_send_packet(
               conn,

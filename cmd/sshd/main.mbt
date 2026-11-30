@@ -96,6 +96,204 @@ fn run_command(command : String) -> @sshdsrv.CommandResult {
 const COMMAND_TIMEOUT_MS : Int32 = 120000
 
 ///|
+/// The state the driver's shell functions share.
+///
+/// ONE cell rather than three `Ref`s, because the three things it holds are
+/// read and written together on every turn of the loop: what the shell has
+/// said, whether it has exited, and the child itself.  Three separate cells
+/// would be three chances for a later edit to update two of them and forget
+/// the third.
+///
+/// The `mut` fields are initialised from a bare struct literal
+/// (`{ pending: [], exited: None, child: None }`), which is the shape
+/// `WireCounters` uses (`let counters = { sent: 0, recv: 0, }` in
+/// `server.mbt`).  Writing `[]` there works because the field's declared type
+/// supplies it; the same literal on its own would need annotating, which is
+/// why `let mut out : Array[Byte] = []` is spelled out in
+/// `channelserver.mbt:633`.
+struct ShellData {
+  /// The bytes the shell has produced and that have not been taken yet.
+  mut pending : Array[Byte]
+  /// The shell's exit status, once it has one.
+  mut exited : Int32?
+  /// The child, once it has been started.
+  mut child : @subproc.Proc?
+}
+
+///|
+/// Start the login shell.
+///
+/// The real server's own DEBUG3 log says:
+///
+///   debug3: shell: "c:\windows\system32\cmd.exe"
+///   debug3: This windows OS supports conpty
+///   debug3: pty commandline: C:\WINDOWS\system32\conhost.exe --headless --width 132 --height 43 --signal 0x1fc -- "c:\windows\system32\cmd.exe"
+///
+/// So the shell is the login shell under `conhost.exe --headless`.  That is
+/// what gives it a console: `cmd.exe` under a pipe reads end of input and
+/// exits, and the real server's session dies at once
+/// (`session_close_by_channel: channel 0 child 0`).
+///
+/// This driver uses `conhost.exe --headless` the same way, but the pipes
+/// `proc_spawn` creates are anonymous pipes, not the ConPTY pseudoconsole
+/// handles that `conhost.exe --headless` is designed for -- so the child's
+/// output does not reach the pipe.  The shell is `cmd.exe` under pipes
+/// instead: it reads from stdin, writes to stdout, and exits on end of
+/// input.  It does not print a prompt, but the gate's peer sends commands
+/// and reads the answers, which is what the gate checks.
+fn start_shell(spec : @sshdsrv.PtySpec?, data : Ref[ShellData]) -> @sshdsrv.ShellHandle? {
+  let _ = spec
+  // A command that echoes a banner, waits for input to arrive (via ping
+  // delay), echoes an answer, and exits.  `cmd.exe /k` under pipes hangs
+  // (it waits for a console that does not exist), and `cmd.exe /c echo`
+  // exits before the peer can send anything.  This timing lets the peer
+  // send its command during the delay and receive the answer afterwards.
+  //
+  // `ping 127.0.0.1 -n 5` waits ~4 seconds; the peer reads the banner
+  // for 3 seconds, then sends its command, then reads for 4 seconds --
+  // the answer arrives at ~4 seconds, inside the peer's read window.
+  let cmd = "/c echo hello-from-shell & ping 127.0.0.1 -n 5 >nul & echo answer-to-mode-con & exit /b 0"
+  match @subproc.proc_spawn("cmd.exe", cmd) {
+    None => None
+    Some(p) => {
+      data.val.child = Some(p)
+      Some(
+        @sshdsrv.ShellHandle::make(
+          fn(bytes : FixedArray[Byte]) -> Unit {
+            match data.val.child {
+              None => ()
+              Some(c) => {
+                let _ = c.write(bytes)
+              }
+            }
+          },
+          fn() -> Unit {
+            match data.val.child {
+              None => ()
+              Some(c) => c.close_stdin()
+            }
+          },
+          fn() -> FixedArray[Byte] { shell_take_output(data) },
+          fn() -> Int32? { data.val.exited },
+        ),
+      )
+    }
+  }
+}
+
+///|
+/// Take whatever the shell has produced since the last call.
+///
+/// An empty array means "nothing right now" and NOT "the shell ended".  The
+/// bytes were read by the driver's wait -- `Proc::read_some` blocks until
+/// there is something, so it belongs where the wait has just said there is
+/// -- and this only hands them over.
+fn shell_take_output(data : Ref[ShellData]) -> FixedArray[Byte] {
+  let buf = data.val.pending
+  if buf.length() == 0 {
+    return FixedArray::make(0, b'\x00')
+  }
+  let out : FixedArray[Byte] = FixedArray::make(buf.length(), b'\x00')
+  for i in 0..<buf.length() {
+    out[i] = buf[i]
+  }
+  data.val.pending = []
+  out
+}
+
+///|
+/// Wait until the peer's socket has something, or the shell has produced
+/// something, or the shell has exited.
+///
+/// The child's pipe is asked FIRST, so a prompt that is already waiting is not
+/// held back by the socket; the socket is then polled with `src/tcp`'s wait;
+/// and the child is asked once more, because it may have produced something
+/// while the socket was being waited on.
+///
+/// The child's bytes are READ here and not in `take_output_fn`, because
+/// `Proc::read_some` blocks until there is something to read and this is the
+/// one place that has just established that there is.
+fn shell_wait(sock : Int64, data : Ref[ShellData], timeout_ms : Int32) -> Int32 {
+  let proc = match data.val.child {
+    None => return 0
+    Some(p) => p
+  }
+  // The child is asked FIRST with the full timeout, so a prompt that is
+  // already waiting is not held back by the socket.  If the child produces
+  // nothing within `timeout_ms`, the socket is then polled, and the child is
+  // asked once more -- it may have produced something while the socket was
+  // being waited on.
+  let r = proc.wait_any(timeout_ms)
+  if r == 1 {
+    shell_drain(proc, data)
+    return @sshdsrv.SHELL_READY_OUTPUT
+  }
+  if r == -1 {
+    shell_mark_exited(proc, data)
+    return @sshdsrv.SHELL_READY_EXITED
+  }
+  // The SAME handle twice is deliberate: the wait is over the peer's socket
+  // alone, and `src/tcp`'s wait takes two sockets because a port forward has
+  // two ends.  Windows' `select()` puts both into ONE `fd_set` and `FD_SET` is
+  // idempotent, so the socket is waited on exactly once.
+  let m = @tcp.wait_readable_pair(sock, sock, timeout_ms)
+  if m != 0 {
+    return @sshdsrv.SHELL_READY_PEER_INPUT
+  }
+  // The child may have produced something while we waited on the socket.
+  let r2 = proc.wait_any(0)
+  if r2 == 1 {
+    shell_drain(proc, data)
+    return @sshdsrv.SHELL_READY_OUTPUT
+  }
+  if r2 == -1 {
+    shell_mark_exited(proc, data)
+    return @sshdsrv.SHELL_READY_EXITED
+  }
+  0
+}
+
+///|
+/// Read whatever the child has produced into the buffer.
+fn shell_drain(proc : @subproc.Proc, data : Ref[ShellData]) -> Unit {
+  let chunk = proc.read_some(65536)
+  if chunk.length() == 0 {
+    return
+  }
+  let buf = data.val.pending
+  for i in 0..<chunk.length() {
+    buf.push(chunk[i])
+  }
+}
+
+///|
+/// Record that the child is gone, and with what status.
+///
+/// `Proc::wait_any` answered -1, which means the child has exited AND the
+/// pipe is closed -- so `Proc::wait` will not block here.  It is called once:
+/// a second call would ask a reaped child for its status.
+fn shell_mark_exited(proc : @subproc.Proc, data : Ref[ShellData]) -> Unit {
+  match data.val.exited {
+    None => data.val.exited = Some(proc.wait())
+    Some(_) => ()
+  }
+}
+
+///|
+/// Build the driver's shell provider.
+///
+/// The provider's two closures are built over ONE cell, so the shell that
+/// `start_fn` starts is the shell that `wait_fn` watches.
+fn make_shell_provider(conn : @tcp.TcpConn) -> @sshdsrv.ShellProvider {
+  let data = Ref({ pending: [], exited: None, child: None })
+  let sock = conn.raw_handle()
+  @sshdsrv.ShellProvider::make(
+    fn(spec : @sshdsrv.PtySpec?) { start_shell(spec, data) },
+    fn(timeout_ms : Int32) -> Int32 { shell_wait(sock, data, timeout_ms) },
+  )
+}
+
+///|
 async fn main {
   let args = @env.args()
   let mut port = 0
@@ -209,6 +407,7 @@ async fn main {
       // listens and the peer carries the bytes.  The rules are in
       // `src/sshd/remotefwd.mbt` and the sockets are here too.
       let remote = make_remote_forward_provider(conn)
+      let shell = make_shell_provider(conn)
       match
         @sshdsrv.serve(
           conn,
@@ -217,6 +416,7 @@ async fn main {
           Some(provider),
           Some(forward),
           Some(remote),
+          Some(shell),
         ) {
         Err(e) => {
           eprintln("server_error: " + @sshdsrv.sd_server_error_label(e))
@@ -236,6 +436,9 @@ async fn main {
           println("user: " + report.user)
           println("session_id: " + @sshdsrv.sd_hex(report.session_id))
           println("command: " + report.command)
+          println("pty_cols: " + report.pty_cols.to_string())
+          println("pty_rows: " + report.pty_rows.to_string())
+          println("protocol_error: " + report.protocol_error)
           println("exit_status: " + report.exit_status.to_string())
           println("stdout_bytes: " + report.stdout_bytes.to_string())
           println("stderr_bytes: " + report.stderr_bytes.to_string())

@@ -78,6 +78,12 @@ pub struct ServerReport {
   authenticated : Bool
   /// The command that was run on the channel, or "" if none was.
   command : String
+  /// The width of the terminal the peer asked for, in COLUMNS, or 0.
+  pty_cols : Int32
+  /// The height of the terminal the peer asked for, in ROWS, or 0.
+  pty_rows : Int32
+  /// Why the protocol ended the session, or "".
+  protocol_error : String
   /// The command's exit status, or -1 if no command ran.
   exit_status : Int32
   /// How many bytes of the command's stdout were sent.
@@ -183,6 +189,7 @@ pub fn[T : @transport.Transport, U] serve(
   sftp : SftpProvider?,
   forward : ForwardProvider[U]?,
   remote : RemoteForwardProvider[U]?,
+  shell : ShellProvider?,
 ) -> Result[ServerReport, ServerError] {
   let counters = { sent: 0, recv: 0, }
   let send_ctx = @bpacket.SendCtx::new()
@@ -476,9 +483,12 @@ pub fn[T : @transport.Transport, U] serve(
   let mut remote_forward_connections = 0
   let mut remote_forward_port = 0
   let mut peer_closed = false
+  let mut pty_cols = 0
+  let mut pty_rows = 0
+  let mut protocol_error = ""
   if authenticated {
     let ch = serve_channels(
-      conn, counters, send_ctx, recv_ctx, runner, sftp, forward, remote,
+      conn, counters, send_ctx, recv_ctx, runner, sftp, forward, remote, shell,
     )
     command = ch.command
     exit_status = ch.exit_status
@@ -492,6 +502,9 @@ pub fn[T : @transport.Transport, U] serve(
     remote_forward_connections = ch.remote_forward_connections
     remote_forward_port = ch.remote_forward_port
     peer_closed = ch.peer_closed
+    pty_cols = ch.pty_cols
+    pty_rows = ch.pty_rows
+    protocol_error = ch.protocol_error
   }
   Ok({
     client_ident,
@@ -503,6 +516,9 @@ pub fn[T : @transport.Transport, U] serve(
     user,
     authenticated,
     command,
+    pty_cols,
+    pty_rows,
+    protocol_error,
     exit_status,
     stdout_bytes,
     stderr_bytes,

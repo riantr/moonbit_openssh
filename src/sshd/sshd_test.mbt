@@ -1266,3 +1266,136 @@ test "t36_the_server_starts_with_no_forward" {
     None => ()
   }
 }
+
+// ---------------------------------------------------------------------------
+// the terminal: pty-req, window-change, and the shell's closing
+// ---------------------------------------------------------------------------
+
+///|
+test "t37_the_pty_request_reads_the_terminal_the_way_the_client_writes_it" {
+  // The client's `channel_pty_req_payload` writes TERM, then the WIDTH, then
+  // the HEIGHT, then the two pixel sizes, then the modes string
+  // (`src/channel/channel.mbt:589`).  The order is the one the real server
+  // reads (`session.c:1872`), and getting it wrong transposes the terminal
+  // -- which is still a legal terminal, which is why it is easy to miss.
+  //
+  // The bytes below are the ones paramiko built when it asked the real server
+  // for a 132x43 terminal and the server logged
+  // `pty commandline: ... --width 132 --height 43 ...`.
+  let extra = sdt_cat_all([
+    @sshwire.write_ssh_string(@sshd.sd_ascii("vt100")),
+    @sshwire.write_u32(132U),
+    @sshwire.write_u32(43U),
+    @sshwire.write_u32(0U),
+    @sshwire.write_u32(0U),
+    @sshwire.write_ssh_string(FixedArray::make(0, b'\x00')),
+  ])
+  match @sshd.sd_parse_pty_req(extra) {
+    None => abort("t37: the pty request did not parse")
+    Some(p) => {
+      sdt_eq_str(p.term, "vt100", "the terminal type")
+      sdt_eq_int(p.cols, 132, "the width in COLUMNS")
+      sdt_eq_int(p.rows, 43, "the height in ROWS")
+      sdt_eq_int(p.pixel_width, 0, "the pixel width")
+      sdt_eq_int(p.pixel_height, 0, "the pixel height")
+    }
+  }
+  // A payload that stops in the middle of a field is refused: a server that
+  // accepts half a field agrees with the wrong peer.
+  //
+  // The cuts are chosen OFF THE MEASURED PAYLOAD, not off round numbers.
+  // "vt100" is five bytes, so the string takes nine bytes with its length
+  // prefix, the four u32s start at nine, and the modes string starts at
+  // twenty-five.  A cut at eleven stops inside the first u32, at fifteen
+  // inside the second, at nineteen inside the third, at twenty-three inside
+  // the fourth, and at twenty-five in front of the modes string.
+  for cut in [11, 15, 19, 23, 25] {
+    let short = match @sshd.sd_slice(extra, 0, cut) {
+      None => abort("t37: could not cut the payload")
+      Some(v) => v
+    }
+    sdt_true(
+      @sshd.sd_parse_pty_req(short) is None,
+      "a pty request cut at " + cut.to_string() + " bytes is refused",
+    )
+  }
+}
+
+///|
+test "t38_a_window_change_carries_four_numbers_and_no_modes" {
+  // RFC 4254 ﾧ6.7: columns, rows, pixel width, pixel height -- and NO modes
+  // string.  The real server reads the four and then the end of the packet,
+  // so a modes string here would be a protocol error.
+  let extra = sdt_cat_all([
+    @sshwire.write_u32(100U),
+    @sshwire.write_u32(40U),
+    @sshwire.write_u32(0U),
+    @sshwire.write_u32(0U),
+  ])
+  match @sshd.sd_parse_window_change(extra) {
+    None => abort("t38: the window change did not parse")
+    Some(w) => {
+      sdt_eq_int(w.cols, 100, "the columns")
+      sdt_eq_int(w.rows, 40, "the rows")
+      sdt_eq_int(w.pixel_width, 0, "the pixel width")
+      sdt_eq_int(w.pixel_height, 0, "the pixel height")
+    }
+  }
+  // three numbers are not four
+  for cut in [4, 8, 12] {
+    let short = match @sshd.sd_slice(extra, 0, cut) {
+      None => abort("t38: could not cut the payload")
+      Some(v) => v
+    }
+    sdt_true(
+      @sshd.sd_parse_window_change(short) is None,
+      "a window change cut at " + cut.to_string() + " bytes is refused",
+    )
+  }
+}
+
+///|
+test "t39_the_shell_ends_differently_depending_on_who_ended_it" {
+  // The peer closed: the answer is a CLOSE and nothing else.  The shell
+  // ended: our EOF first, then the exit status, then the CLOSE.
+  //
+  // The same two-way question is asked about a forward, and t32 pins that
+  // answer; this is the shell's.
+  match @sshd.sd_shell_close_plan(true) {
+    @sshd.ShellClose::AnswerClose => ()
+    _ => abort("t39: a peer that closed should get a close and nothing else")
+  }
+  match @sshd.sd_shell_close_plan(false) {
+    @sshd.ShellClose::EofThenClose => ()
+    _ => abort("t39: a shell that ended should get an EOF and then a close")
+  }
+}
+
+///|
+test "t40_a_disconnect_carries_the_language_tag" {
+  // THREE fields, and the language tag is present and empty -- the same
+  // shape as the CHANNEL_OPEN_FAILURE payload that t18 pins, for the same
+  // reason: leaving the tag out makes the peer read the next packet's bytes
+  // as the tag.
+  let got = @sshd.sd_disconnect_payload(2U, "you already have a pty.")
+  match @sshd.sd_read_u32(got, 0) {
+    None => abort("t40: the reason code did not parse")
+    Some(v) => sdt_eq_int(v.reinterpret_as_int(), 2, "the reason code")
+  }
+  let mut off = 4
+  let lens : Array[Int32] = []
+  for _ in 0..<2 {
+    match @sshd.sd_read_string(got, off) {
+      None => abort("t40: a string field did not parse")
+      Some((body, next)) => {
+        lens.push(body.length())
+        off = next
+      }
+    }
+  }
+  sdt_eq_int(lens.length(), 2, "two string fields after the reason code")
+  sdt_eq_int(lens[0], 23, "the description")
+  sdt_eq_int(lens[1], 0, "the language tag is present and empty")
+  sdt_eq_int(off, got.length(), "no trailing bytes")
+  sdt_eq_int(@sshwire.SSH_MSG_DISCONNECT.to_int(), 1, "the disconnect number")
+}

@@ -248,7 +248,7 @@ mb_subproc_spawn2(const unsigned char *image, int image_len,
 	 * with a space in it in one piece.
 	 */
 	memset(&pi, 0, sizeof(pi));
-	if (!CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL,
+	if (!CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL,
 	                    &si, &pi)) {
 		goto fail;
 	}

@@ -13,6 +13,15 @@
 pub const SSH_MSG_SERVICE_REQUEST : Byte = b'\x05'
 
 ///|
+/// SSH_MSG_DISCONNECT (RFC 4253 §11.1)
+///
+/// The number is 1: the FIRST transport-layer message number.  This package
+/// carried every channel and userauth number and not this one, because
+/// nothing in it had ever had to end a connection the protocol itself
+/// forbade -- which is what a SECOND `pty-req` is.
+pub const SSH_MSG_DISCONNECT : Byte = b'\x01'
+
+///|
 /// SSH_MSG_SERVICE_ACCEPT (RFC 4253 §7.1)
 pub const SSH_MSG_SERVICE_ACCEPT : Byte = b'\x06'
 
