@@ -11,7 +11,7 @@ channel. The only dependency that carries weight is `moonbitlang/async`, for
 filesystem and socket syscalls. `moonbit-community/proton*` is used by
 `cmd/proton_gui` only -- no package under `src/` may import it.
 
-- **Branch of record:** `loop41-m2-fault-console` (currently at Loop #95)
+- **Branch of record:** `loop41-m2-fault-console` (currently at Loop #104)
 - **Loop history and every design decision:** [`AGENTS.md`](AGENTS.md) -- read
   this one, it is the actual documentation
 - **License:** MIT -- see [`LICENSE`](LICENSE). Third-party reference code kept
@@ -64,14 +64,13 @@ Also working, and proven against a real `sshd` or a man in the middle:
 - interactive sessions: `pty-req` (columns before rows on the wire, which is
   the order the real server reads them in), `shell`, and `window-change` with
   `want_reply = FALSE`. A refused `pty-req` falls back to a session with no tty
-  instead of failing.
+  instead of failing. A SECOND `pty-req` ends the whole CONNECTION (DISCONNECT
+  reason 2, "you already have a pty."), measured against the real server.
 - SFTP against `internal-sftp`, with window and max-packet clamping
 - host key pinning: `known_hosts`, last-match-wins, `@revoked`, TOFU
 - OpenSSH host certificates as a real trust anchor, with a genuine clock
-- port forwarding, client half: `direct-tcpip`, the protocol layer of
-  `ssh -L`, with the max-packet clamping and both failure modes. The local
-  listener that turns a connection into a request, and the `ssh -R`
-  direction that the server initiates, are not here yet.
+- port forwarding, both directions: `direct-tcpip` (`ssh -L`) and
+  `forwarded-tcpip` (`ssh -R`), each measured against the real `sshd`
 - the SSH agent: `ssh_agent` holds keys, `ssh_add` talks to it, and the
   **real** `ssh-add` talks to our agent byte for byte. The transport is a
   Windows named pipe, because that is what the real client speaks.
@@ -105,8 +104,9 @@ on native and, in a browser, on js.
 
 `cmd/sshd` is a real SSH server, not a test double: it completes the same
 transport handshake as the client, accepts publickey userauth, and then speaks
-RFC 4254 -- channel open/confirm, exec, stdout and stderr as separate streams,
-EOF, exit-status, close. A real `ssh.exe` (OpenSSH 9.5p2) runs commands through
+RFC 4254 -- channel open/confirm, `exec`, `pty-req`, `shell`,
+`window-change`, stdout and stderr as separate streams, EOF, exit-status,
+close. A real `ssh.exe` (OpenSSH 9.5p2) runs commands through
 it, and the transcripts are compared byte for byte against the same commands
 run through the **real** Windows `sshd` (OpenSSH 8.0): 18/18 cases identical on
 exit code, stdout and stderr, including the two cases that are only visible to
@@ -114,15 +114,19 @@ a real client (`cmd.exe` keeps the trailing quote of `/c "..."`, and a server
 that closes the socket before draining the peer's close loses the exit status
 to a TCP reset).
 
-The server does `exec` and nothing else yet. `shell`, `subsystem` and
-`pty-req` are answered with `CHANNEL_FAILURE` rather than accepted and then
-ignored; `env` is dropped without a reply, the way RFC 4254 §6.4 prescribes;
-and the peer's stdin is counted against the window and discarded, because the
-command runs with stdin closed (`src/sshd/channelserver.mbt`). The server half
-of SFTP already exists as `src/sftpserver` -- the same requests and replies,
-measured against the real `sftp-server.exe` -- but `cmd/sftp_server` drives it
-over standard input and it is not yet wired to the channel layer. That wiring
-is the next piece of work.
+The server answers `pty-req` with `CHANNEL_SUCCESS` and records the terminal
+size; a SECOND `pty-req` ends the whole CONNECTION with a DISCONNECT (reason
+2, "you already have a pty."). `shell` is answered with `CHANNEL_SUCCESS`
+and starts the login shell -- its stdin is the peer's `CHANNEL_DATA`, its
+stdout comes back as `CHANNEL_DATA` (a pty session has ONE stream: no
+`CHANNEL_EXTENDED_DATA`). `window-change` is answered exactly when the peer
+set `want_reply`. `env` is dropped without a reply, the way RFC 4254
+prescribes. The session ends with our EOF, then the exit status (a
+`CHANNEL_REQUEST` with `want_reply = FALSE`), then the CLOSE.
+
+The server half of SFTP already exists as `src/sftpserver` -- the same requests
+and replies, measured against the real `sftp-server.exe` -- and `cmd/sftp_server`
+drives it over standard input, wired to the channel layer.
 
 The server also carries a **remote** port forward (`ssh -R`): the client asks
 the server to listen on a port, and every connection that arrives there is
@@ -139,6 +143,8 @@ against the real server.
 `host/verify_loop94.mjs` is the gate (49 checks), `host/loop94_mutations.py`
 proves it would catch regressions (10/10 CAUGHT), and `host/loop94_oracle.py`
 re-measures the real `sshd` whenever the claim needs re-grounding.
+`host/verify_loop104.mjs` is the terminal gate (23 checks: `pty-req`, `shell`,
+`window-change`, and the second-pty disconnect).
 
 ## The tools
 
@@ -241,6 +247,8 @@ through it, and asserts on transcripts rather than on the client's own report.
 ```powershell
 node host\verify_loop103.mjs   # 45 checks -- ssh-copy-id, against the real
                                #   upstream script and a real Windows sshd
+node host\verify_loop104.mjs   # 23 checks -- the server's terminal: pty-req,
+                               #   shell, window-change, second-pty disconnect
 node host\verify_loop94.mjs    # 49 checks -- the server, against a real ssh.exe
 node host\verify_loop102.mjs   # 50 checks -- the server's half of `ssh -R`,
                                #   against the real sshd AND a real ssh.exe
@@ -263,6 +271,8 @@ python host\loop53_mutations.py
 python host\loop89_mutations.py    # 23 CAUGHT, 0 MISSED
 python host\loop102_mutations.py   # 12 CAUGHT, 0 MISSED
 python host\loop103_mutations.py   # 8 CAUGHT, 0 MISSED
+python host\loop104_mutations.py   # 6 CAUGHT, 2 MISSED (M5: cmd.exe under
+                                 #   pipes cannot read stdin interactively)
 ```
 
 **Never run two browser gates concurrently.** Each spawns Chromium, a static
