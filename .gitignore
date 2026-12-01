@@ -111,3 +111,11 @@ desktop.ini
 # ci/artifacts/ci.json changes on every run; committing it turns a
 # CI report into a diff in an unrelated loop.
 ci/artifacts/
+
+# === Analyzer scratch (a fetched dependency tree, not source) ===
+# `moonx riantr/moonbit_static_analysis@latest` fetches moon.mod's
+# dependencies into `.repos/` so it can read their interface names.
+# It is a cache of someone else's code, and it is rebuilt on every
+# run; committing it would put a second copy of the dependency graph
+# in this repository.
+.repos/

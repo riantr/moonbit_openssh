@@ -126,10 +126,14 @@ fn sc_barrett_reduce(r : Sc, x : FixedArray[UInt64]) -> Unit {
   }
   // r1 - r2 → r->v[0..32]
   let mut pb : UInt64 = 0
-  let mut b : UInt64 = 0
   for i = 0; i < 32; i = i + 1 {
     pb = pb + r2[i]
-    b = sc_lt16(r1[i], pb)
+    // `b` is the borrow bit for THIS iteration only: it is read on the next
+    // line and then folded back into `pb`.  Declaring it inside the loop is
+    // what says so -- an outer `let mut b = 0` would carry an initial value
+    // that is written before it is ever read, and the static analyzer says
+    // so (DeadStore, MSA-015).
+    let b = sc_lt16(r1[i], pb)
     r[i] = r1[i] - pb + (b << 8)
     pb = b
   }
