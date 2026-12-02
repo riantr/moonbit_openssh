@@ -12997,3 +12997,101 @@ Not `_build/` alone: `verify_c/` holds the C harnesses, and those are two of
 the four exes the AV picked.  The directory to trust is the repository root
 `E:\src\moon\openssh_moonbit`, **with subdirectories included**, in both AVs.
 
+### Loop #108: four red gates, three causes, and a formatter that had been missing all along
+
+GitHub run `46570838010` (the push of `4ca21cf`) failed four gates:
+`verify_loop41`, `verify_loop66`, `verify_loop67`, `verify_loop68`.  Three
+of them had **one** cause, the fourth had another, and the hypothesis that
+started the investigation was wrong.
+
+#### `moon update` does not change dependency versions
+
+The suspicion was that the `moon update` step added to the CI in Loop #105
+pushed the dependency graph past the commit and broke the build.  Measured:
+`moon update` then `git diff -- moon.mod` is **empty**, and `moon update
+--help` says what it does -- "Refresh registry metadata and report dependency
+updates ... **without changing declarations**".  It synchronises the registry
+index and the symbols; the exact versions in `moon.mod` are what the build
+uses.  The step is still worth having (a fresh runner has no registry index,
+so nothing resolves without it), but it is not an upgrade button.  To move a
+dependency, use `moon add <pkg>@<version>` or `moon add <pkg> --upgrade`.
+
+#### One API change, three red gates
+
+Proton 0.3.4 exposed the `App` builders as `self : App -> App`, so
+`cmd/proton_gui` was one fluent chain:
+
+```moonbit
+@proton.html("...", console_html())
+.identifier("dev.openssh-moonbit.console")
+.commands(registrar => { ... })
+.run_or_abort()
+```
+
+Proton 0.10.1 changed **every** builder on `App` to `self : App -> Unit`:
+they mutate the app in place instead of returning a new one.  The chain no
+longer type-checks, and the compiler says exactly why -- `Type Unit has no
+method commands` (error `[4015]`).  The fix is the style proton itself now
+uses (see `App(..debug(enabled=debug))` inside proton's own
+`facade_builders.mbt`): keep the `App` in a binding and call each builder on
+it.
+
+That one package accounted for three of the four red gates, and each of them
+was red for a *different* reason:
+
+| gate | why the API change made it red |
+|---|---|
+| `verify_loop41` | it builds `cmd/proton_gui` and drives it over CDP; the build failed |
+| `verify_loop66` | the warning collector refuses to report a package that **failed to build** ("their warnings are NOT reliable"), so the accept table could not be compared |
+| `verify_loop68` | it asserts every `cmd/*` package builds on exactly the target it declares; `cmd/proton_gui` built on **nothing** |
+
+A gate that reads a build failure as "the package is clean" is the failure
+mode Loop #66 already wrote down, and it is worth remembering that the same
+one line of source code reached three gates through three different
+mechanisms.
+
+#### `moon fmt --check` was red for a different, older reason
+
+`verify_loop67` was already failing at `v0.2.0` (run `46366295014`, where
+loop41/66/68 were all green), so it was **not** a proton regression.  Loop
+#104 had left two files unformatted: `cmd/sshd/main.mbt` and
+`src/sshd/channelserver.mbt`.  `moon fmt --check` exits `4294967295` -- Rust
+`exit(-1)` on Windows -- and names the offending files in `diff --git`
+headers.  `moon fmt` in write mode fixed three files (those two plus the
+`cmd/proton_gui` edit) and the CJK guard confirmed every CJK run was
+identical afterwards: `python host/cjk_snapshot.py check .cjk_snapshot.json`
+reported `17629` snapshot runs against `17630` tree runs, unchanged, before
+and after.
+
+`moon fmt --check` reports a **PARTIAL** set -- it names the files it would
+rewrite and exits non-zero, and it is not a count to compare against.  Loop
+#67's message now carries those file names, because the run that went red
+said only "moon fmt --check exited 4294967295", which does not say which
+files to look at.
+
+#### `moonfmt.exe` is not installed by the Windows installer
+
+Worth writing down because it cost the most time here.  The MoonBit Windows
+installer keeps **only** `moon.exe` in `~/.moon/bin` and deletes everything
+else; `moon` fetches `moonc`, `moonrun` and `moonfmt` on demand.  On CI that
+works.  On this machine it did not, because the AV had already deleted
+`~/.moon/bin/moonfmt.exe` -- the same AV that eats `blackbox_test.exe` -- and
+`moon fmt` then panicked with "failed to resolve MoonBit tool `moonfmt`".
+
+Three facts that follow:
+
+* the surviving copy is `~/.moon/bin-0.1.20261117/moonfmt.exe`, and
+  `MOONFMT_OVERRIDE` points `moon fmt` at an explicit path when the default
+  one is gone;
+* **the formatter's version must match the toolchain.**  The copy inside
+  `~/.moon/moonbit-windows-x86_64.zip` is from 2025-09 and produces bogus
+  diffs -- it wanted to rewrite ten files that the current formatter leaves
+  alone, and it wanted to add `noraise` to `async fn main`;
+* `moon version --all` on a runner lists only `moon`, `moonc` and `moonrun`.
+  It does **not** prove `moonfmt` is present, because `moon` downloads the
+  formatter on demand rather than at install time.
+
+Adding `C:\Users\hp\.moon\bin` to both AVs' trust zones (together with the
+repository root) is therefore not only about `blackbox_test.exe`: it is also
+what keeps `moon fmt` runnable on this machine.
+

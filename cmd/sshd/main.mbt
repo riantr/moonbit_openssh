@@ -141,7 +141,10 @@ struct ShellData {
 /// instead: it reads from stdin, writes to stdout, and exits on end of
 /// input.  It does not print a prompt, but the gate's peer sends commands
 /// and reads the answers, which is what the gate checks.
-fn start_shell(spec : @sshdsrv.PtySpec?, data : Ref[ShellData]) -> @sshdsrv.ShellHandle? {
+fn start_shell(
+  spec : @sshdsrv.PtySpec?,
+  data : Ref[ShellData],
+) -> @sshdsrv.ShellHandle? {
   let _ = spec
   // A command that echoes a banner, waits for input to arrive (via ping
   // delay), echoes an answer, and exits.  `cmd.exe /k` under pipes hangs
@@ -285,7 +288,7 @@ fn shell_mark_exited(proc : @subproc.Proc, data : Ref[ShellData]) -> Unit {
 /// The provider's two closures are built over ONE cell, so the shell that
 /// `start_fn` starts is the shell that `wait_fn` watches.
 fn make_shell_provider(conn : @tcp.TcpConn) -> @sshdsrv.ShellProvider {
-  let data = Ref({ pending: [], exited: None, child: None })
+  let data = Ref({ pending: [], exited: None, child: None, })
   let sock = conn.raw_handle()
   @sshdsrv.ShellProvider::make(
     fn(spec : @sshdsrv.PtySpec?) { start_shell(spec, data) },

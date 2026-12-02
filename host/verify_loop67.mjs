@@ -65,10 +65,40 @@ check("moon fmt --check is clean over the whole tree", () => {
     r.code === 0,
     `moon fmt --check exited ${r.code}. It reports a PARTIAL set, so this is ` +
     `not a count to compare against -- re-run it after any format to see the ` +
-    `next batch.`
+    `next batch.` + namedFiles(r.out)
   );
   return "exit 0";
 });
+
+// Loop #108: the failure message above named the exit code and nothing else.
+// On the run that went red, the artifact log for this step said exactly
+// "moon fmt --check exited 4294967295" -- which does not say WHICH files the
+// formatter would rewrite, and that is the only thing a reader needs. The
+// formatter prints one `diff --git a/<file> b/<file>` header per file it
+// would change, so the file names are already in the captured output; they
+// just were not carried into the message.
+//
+// So pull them out and put them in the message. Nothing else about the
+// check changes: this is a diagnosability fix, not a weaker assertion.
+function namedFiles(out) {
+  const names = [];
+  for (const line of (out || "").split(/\r?\n/)) {
+    const m = line.match(/^diff --git "a[\\/]?(.*?)" "b[\\/]?/);
+    if (m) {
+      // The formatter prints absolute paths; the reader wants the ones
+      // relative to the repository, which is how every other path in this
+      // gate is written.
+      let p = m[1].replace(/\\/g, "/");
+      if (p.startsWith(ROOT.replace(/\\/g, "/") + "/")) {
+        p = p.slice(ROOT.replace(/\\/g, "/").length + 1);
+      }
+      names.push(p);
+    }
+  }
+  if (names.length === 0) return "";
+  return "\n      files the formatter would rewrite: " +
+    [...new Set(names)].join(", ");
+}
 
 check("no source file is CRLF where the formatter emits LF", () => {
   // Loop #67 finding: 2 of the 10 files `moon fmt --check` first named had

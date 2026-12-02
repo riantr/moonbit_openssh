@@ -214,19 +214,41 @@ fn console_html() -> String {
   head + script
 }
 
+///| Loop #108: the `App` builders stopped being chainable.
+
+///| Proton 0.3.4 exposed `App::identifier` and `App::commands` as
+
+///| `self : App -> App`, so the console was written as one fluent chain.
+
+///| Proton 0.10.1 changed every builder on `App` to `self : App -> Unit`:
+
+///| they mutate the app in place instead of returning a new one. The old
+
+///| chain therefore no longer type-checks -- `.identifier(...)` yields `Unit`,
+
+///| and `Unit` has no method `commands`. The compiler says so exactly:
+
+///| "Type Unit has no method commands" (error [4015]).
+
+///| The fix is the builder style proton itself now uses: keep the `App` in a
+
+///| binding and call each builder on it. That is the same shape as
+
+///| `App(..debug(enabled=debug))` inside proton's own `facade_builders.mbt`.
+
 ///|
 async fn main {
-  @proton.html(
+  let app = @proton.html(
     "moonbit_openssh fault console",
     console_html(),
     width=980,
     height=720,
   )
-  .identifier("dev.openssh-moonbit.console")
-  .commands(registrar => {
+  app.identifier("dev.openssh-moonbit.console")
+  app.commands(registrar => {
     registrar.bind(cmd_list, fault_list)
     registrar.bind(cmd_run, fault_run)
     registrar.bind(cmd_all, fault_all)
   })
-  .run_or_abort()
+  app.run_or_abort()
 }

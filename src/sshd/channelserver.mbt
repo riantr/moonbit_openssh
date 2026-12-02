@@ -157,13 +157,7 @@ pub fn PtySpec::make(
   pixel_width : Int32,
   pixel_height : Int32,
 ) -> PtySpec {
-  {
-    term: term,
-    cols: cols,
-    rows: rows,
-    pixel_width: pixel_width,
-    pixel_height: pixel_height,
-  }
+  { term, cols, rows, pixel_width, pixel_height, }
 }
 
 ///|
@@ -238,12 +232,7 @@ pub fn WindowSize::make(
   pixel_width : Int32,
   pixel_height : Int32,
 ) -> WindowSize {
-  {
-    cols: cols,
-    rows: rows,
-    pixel_width: pixel_width,
-    pixel_height: pixel_height,
-  }
+  { cols, rows, pixel_width, pixel_height, }
 }
 
 ///|
@@ -304,12 +293,7 @@ pub fn ShellHandle::make(
   take_output_fn : () -> FixedArray[Byte],
   exit_fn : () -> Int32?,
 ) -> ShellHandle {
-  {
-    write_fn: write_fn,
-    close_input_fn: close_input_fn,
-    take_output_fn: take_output_fn,
-    exit_fn: exit_fn,
-  }
+  { write_fn, close_input_fn, take_output_fn, exit_fn, }
 }
 
 ///|
@@ -339,7 +323,7 @@ pub fn ShellProvider::make(
   start_fn : (PtySpec?) -> ShellHandle?,
   wait_fn : (Int32) -> Int32,
 ) -> ShellProvider {
-  { start_fn: start_fn, wait_fn: wait_fn, }
+  { start_fn, wait_fn, }
 }
 
 ///|
@@ -803,7 +787,7 @@ fn[T : @transport.Transport] sd_shell_loop(
       match sd_recv_packet(conn, counters, recv_ctx) {
         Closed => done = true
         BadPacket(_) => done = true
-        Packet(t, payload) => {
+        Packet(t, payload) =>
           if t == @sshwire.SSH_MSG_CHANNEL_DATA {
             // `uint32 recipient channel || string data`
             let data = match sd_read_string(payload, 4) {
@@ -826,7 +810,6 @@ fn[T : @transport.Transport] sd_shell_loop(
           } else {
             ()
           }
-        }
       }
     }
     // ---- send what is waiting, as far as the window allows ----
@@ -1994,15 +1977,8 @@ pub fn[T : @transport.Transport, U] serve_channels(
           }
           // The shell owns the channel from here on.
           let outcome = sd_shell_loop(
-            conn,
-            counters,
-            send_ctx,
-            recv_ctx,
-            peer_channel,
-            peer_window,
-            peer_max_packet,
-            provider,
-            handle,
+            conn, counters, send_ctx, recv_ctx, peer_channel, peer_window, peer_max_packet,
+            provider, handle,
           )
           peer_window = outcome.window_left
           report.command = "shell"
