@@ -65,6 +65,11 @@ fn write_bytes(bytes : FixedArray[Byte]) -> Unit {
 /// then, and it says nothing on the way out: the client's exit status
 /// is what it reads, not a farewell.
 fn main {
+  // Set the SFTP root directory for path traversal protection.
+  // An empty string means no restriction (backward compatible).
+  // TODO: make this configurable via command line or environment variable.
+  let _ = @sftpserver.native_set_root("")
+
   let fs = @sftpserver.real_server_fs()
   let clock = @sftpserver.real_server_clock()
   let state = @sftpserver.ServerState::new(clock)

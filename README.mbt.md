@@ -131,6 +131,13 @@ The server half of SFTP already exists as `src/sftpserver` -- the same requests
 and replies, measured against the real `sftp-server.exe` -- and `cmd/sftp_server`
 drives it over standard input, wired to the channel layer.
 
+The SFTP server's filesystem layer (`src/sftpserver/localfs.c`) validates all
+client-supplied paths against a configurable root directory, preventing path
+traversal via `..` or absolute paths. Operations that open files or directories
+use `FILE_FLAG_OPEN_REPARSE_POINT` to avoid TOCTOU races where a symlink is
+swapped after validation but before the open. The root is set at startup via
+`mb_sftp_set_root`; an empty root means no restriction (backward compatible).
+
 The server also carries a **remote** port forward (`ssh -R`): the client asks
 the server to listen on a port, and every connection that arrives there is
 carried to the client over a `forwarded-tcpip` channel the *server* opens

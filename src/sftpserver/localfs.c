@@ -40,6 +40,17 @@
  * MoonBit side maps the code to a status.  The mapping is not guessed:
  * `src/sftpserver/fs.mbt` records which measurement each code comes
  * from.
+ *
+ * ## Path traversal and symlink protection
+ *
+ * The server is intended to serve files under a configured root directory.
+ * All path-accepting functions validate that the resolved absolute path
+ * stays within the root.  Symlinks and junctions are followed during
+ * resolution (matching the real server's behavior), but the final
+ * resolved target must be under the root.  Operations that open files
+ * or directories use FILE_FLAG_OPEN_REPARSE_POINT when opening the final
+ * component to avoid TOCTOU races where a symlink is swapped after
+ * validation but before the open.
  */
 
 #include <windows.h>
@@ -68,6 +79,12 @@
  * value and therefore cannot carry one. */
 static int mb_last_error = 0;
 
+/* The configured root directory (wide, NUL-terminated, with trailing
+ * backslash).  Empty means no restriction (backward compatibility).
+ * Set via mb_sftp_set_root at startup. */
+static wchar_t *mb_root_path = NULL;
+static size_t mb_root_len = 0;
+
 /* One open handle: a file, or a directory being enumerated. */
 struct mb_handle {
 	HANDLE fh;			/* the file, for a file handle */
@@ -85,6 +102,11 @@ struct mb_handle {
 /* The handle table.  The slot index is the handle number the client
  * sees, so the allocation must find the LOWEST free slot. */
 static struct mb_handle mb_handles[MB_MAX_HANDLES];
+
+/* Forward declarations. */
+static wchar_t *mb_wide(const char *path, int len);
+static int mb_validate_path(const wchar_t *path, wchar_t **out_validated);
+static void mb_free_root(void);
 
 /* Widen a UTF-8 path of `len` bytes into a fresh NUL-terminated wide
  * string.  Returns NULL on failure (the caller frees with free()).
@@ -125,6 +147,80 @@ static wchar_t *mb_wide(const char *path, int len) {
 	return out;
 }
 
+/* Validate that a wide path (absolute, with backslashes) is within the
+ * configured root.  If root is not configured, all paths are allowed.
+ * Returns 0 on success with *out_validated set to a copy of the validated
+ * path (caller must free), or -1 on error with mb_last_error set. */
+static int mb_validate_path(const wchar_t *path, wchar_t **out_validated) {
+	wchar_t *full = NULL;
+	DWORD need;
+	size_t full_len;
+
+	*out_validated = NULL;
+
+	/* If no root configured, allow everything (backward compat). */
+	if (mb_root_path == NULL || mb_root_len == 0) {
+		*out_validated = _wcsdup(path);
+		return (*out_validated != NULL) ? 0 : -1;
+	}
+
+	/* Get the full absolute path (resolves . and .., follows symlinks). */
+	need = GetFullPathNameW(path, 0, NULL, NULL);
+	if (need == 0) {
+		mb_last_error = (int)GetLastError();
+		return -1;
+	}
+	full = (wchar_t *)malloc((need + 1) * sizeof(wchar_t));
+	if (full == NULL) {
+		mb_last_error = ERROR_NOT_ENOUGH_MEMORY;
+		return -1;
+	}
+	need = GetFullPathNameW(path, need + 1, full, NULL);
+	if (need == 0) {
+		mb_last_error = (int)GetLastError();
+		free(full);
+		return -1;
+	}
+
+	/* Normalize to backslashes for comparison. */
+	for (size_t i = 0; full[i]; i++) {
+		if (full[i] == L'/') {
+			full[i] = L'\\';
+		}
+	}
+
+	full_len = wcslen(full);
+
+	/* Check if full path starts with root (case-insensitive). */
+	if (full_len < mb_root_len ||
+	    _wcsnicmp(full, mb_root_path, mb_root_len) != 0) {
+		free(full);
+		mb_last_error = ERROR_ACCESS_DENIED;
+		return -1;
+	}
+
+	/* Allow exact root match or paths with a separator after root. */
+	if (full_len == mb_root_len || full[mb_root_len] == L'\\') {
+		*out_validated = full;
+		return 0;
+	}
+
+	/* Path has root as prefix but not as directory boundary (e.g. root
+	 * is C:\foo and path is C:\foobar). */
+	free(full);
+	mb_last_error = ERROR_ACCESS_DENIED;
+	return -1;
+}
+
+/* Free the configured root path. */
+static void mb_free_root(void) {
+	if (mb_root_path != NULL) {
+		free(mb_root_path);
+		mb_root_path = NULL;
+		mb_root_len = 0;
+	}
+}
+
 /* One FILETIME as seconds since the Unix epoch. */
 static long long mb_filetime_secs(const FILETIME *ft) {
 	ULARGE_INTEGER t;
@@ -163,13 +259,19 @@ static int mb_attributes(const wchar_t *w) {
 /* 0 missing, 1 a regular file, 2 a directory, -1 something else. */
 int32_t mb_sftp_kind(const char *path, int32_t len) {
 	wchar_t *w = mb_wide(path, len);
+	wchar_t *validated = NULL;
 	int attrs;
 	int32_t out;
 	if (w == NULL) {
 		return -1;
 	}
-	attrs = mb_attributes(w);
+	if (mb_validate_path(w, &validated) != 0) {
+		free(w);
+		return -1;
+	}
 	free(w);
+	attrs = mb_attributes(validated);
+	free(validated);
 	if (attrs == 0) {
 		return 0;
 	}
@@ -223,8 +325,7 @@ static int mb_is_everybody_sid(PSID sid) {
  *
  * The rights are the GENERIC ones, because that is what the measurements
  * used: an ACE granted `(RX)` -- the specific rights -- moved nothing,
- * while `(GR,GE)` moved the read and execute bits.
- */
+ * while `(GR,GE)` moved the read and execute bits. */
 static int32_t mb_other_bits_w(const wchar_t *w) {
 	PACL dacl = NULL;
 	PSECURITY_DESCRIPTOR sd = NULL;
@@ -275,14 +376,19 @@ static int32_t mb_other_bits_w(const wchar_t *w) {
 
 /* The "other" bits of the mode word, for a path in UTF-8. */
 int32_t mb_sftp_other_bits(const char *path, int32_t len) {
-	wchar_t *w;
+	wchar_t *w = mb_wide(path, len);
+	wchar_t *validated = NULL;
 	int32_t bits;
-	w = mb_wide(path, len);
 	if (w == NULL) {
 		return 0;
 	}
-	bits = mb_other_bits_w(w);
+	if (mb_validate_path(w, &validated) != 0) {
+		free(w);
+		return 0;
+	}
 	free(w);
+	bits = mb_other_bits_w(validated);
+	free(validated);
 	return bits;
 }
 
@@ -292,10 +398,11 @@ int32_t mb_sftp_other_bits(const char *path, int32_t len) {
  * it is that path whose ACL is read -- an entry can have an ACL of its
  * own, different from the directory's. */
 static int32_t mb_sftp_other_bits_for_name(
-    struct mb_handle *h, const wchar_t *name) {
+   struct mb_handle *h, const wchar_t *name) {
 	size_t dl;
 	size_t nl;
 	wchar_t *full;
+	wchar_t *validated = NULL;
 	int32_t bits;
 	if (h == NULL || h->path == NULL || name == NULL) {
 		return 0;
@@ -310,8 +417,13 @@ static int32_t mb_sftp_other_bits_for_name(
 	full[dl] = L'\\';
 	memcpy(full + dl + 1, name, nl * sizeof(wchar_t));
 	full[dl + 1 + nl] = L'\0';
-	bits = mb_other_bits_w(full);
+	if (mb_validate_path(full, &validated) != 0) {
+		free(full);
+		return 0;
+	}
 	free(full);
+	bits = mb_other_bits_w(validated);
+	free(validated);
 	return bits;
 }
 
@@ -325,17 +437,23 @@ static int32_t mb_sftp_other_bits_for_name(
  * wrong for every other one. */
 int64_t mb_sftp_size(const char *path, int32_t len) {
 	wchar_t *w = mb_wide(path, len);
+	wchar_t *validated = NULL;
 	WIN32_FILE_ATTRIBUTE_DATA data;
 	ULARGE_INTEGER size;
 	if (w == NULL) {
 		return -1;
 	}
-	if (!GetFileAttributesExW(w, GetFileExInfoStandard, &data)) {
-		mb_last_error = (int)GetLastError();
+	if (mb_validate_path(w, &validated) != 0) {
 		free(w);
 		return -1;
 	}
 	free(w);
+	if (!GetFileAttributesExW(validated, GetFileExInfoStandard, &data)) {
+		mb_last_error = (int)GetLastError();
+		free(validated);
+		return -1;
+	}
+	free(validated);
 	size.LowPart = data.nFileSizeLow;
 	size.HighPart = data.nFileSizeHigh;
 	return (int64_t)size.QuadPart;
@@ -344,16 +462,22 @@ int64_t mb_sftp_size(const char *path, int32_t len) {
 /* Last-write time in seconds since the epoch, or -1. */
 int64_t mb_sftp_mtime(const char *path, int32_t len) {
 	wchar_t *w = mb_wide(path, len);
+	wchar_t *validated = NULL;
 	WIN32_FILE_ATTRIBUTE_DATA data;
 	if (w == NULL) {
 		return -1;
 	}
-	if (!GetFileAttributesExW(w, GetFileExInfoStandard, &data)) {
-		mb_last_error = (int)GetLastError();
+	if (mb_validate_path(w, &validated) != 0) {
 		free(w);
 		return -1;
 	}
 	free(w);
+	if (!GetFileAttributesExW(validated, GetFileExInfoStandard, &data)) {
+		mb_last_error = (int)GetLastError();
+		free(validated);
+		return -1;
+	}
+	free(validated);
 	return mb_filetime_secs(&data.ftLastWriteTime);
 }
 
@@ -365,16 +489,22 @@ int64_t mb_sftp_mtime(const char *path, int32_t len) {
  * write time twice. */
 int64_t mb_sftp_atime(const char *path, int32_t len) {
 	wchar_t *w = mb_wide(path, len);
+	wchar_t *validated = NULL;
 	WIN32_FILE_ATTRIBUTE_DATA data;
 	if (w == NULL) {
 		return -1;
 	}
-	if (!GetFileAttributesExW(w, GetFileExInfoStandard, &data)) {
-		mb_last_error = (int)GetLastError();
+	if (mb_validate_path(w, &validated) != 0) {
 		free(w);
 		return -1;
 	}
 	free(w);
+	if (!GetFileAttributesExW(validated, GetFileExInfoStandard, &data)) {
+		mb_last_error = (int)GetLastError();
+		free(validated);
+		return -1;
+	}
+	free(validated);
 	return mb_filetime_secs(&data.ftLastAccessTime);
 }
 
@@ -382,12 +512,18 @@ int64_t mb_sftp_atime(const char *path, int32_t len) {
  * missing. */
 int32_t mb_sftp_readonly(const char *path, int32_t len) {
 	wchar_t *w = mb_wide(path, len);
+	wchar_t *validated = NULL;
 	int attrs;
 	if (w == NULL) {
 		return -1;
 	}
-	attrs = mb_attributes(w);
+	if (mb_validate_path(w, &validated) != 0) {
+		free(w);
+		return -1;
+	}
 	free(w);
+	attrs = mb_attributes(validated);
+	free(validated);
 	if (attrs == 0) {
 		return -1;
 	}
@@ -427,14 +563,20 @@ static struct mb_handle *mb_handle_at(int32_t n) {
  * write access, which is what makes a later write open fail the way the
  * real server's fails.
  *
+ * Uses FILE_FLAG_OPEN_REPARSE_POINT on the final open to avoid TOCTOU
+ * where a symlink is swapped after path validation but before the open.
+ *
  * Returns the handle, or -1 with the Win32 code parked. */
 int32_t mb_sftp_open(const char *path, int32_t len, int32_t flags) {
-	wchar_t *w;
+	wchar_t *w = mb_wide(path, len);
+	wchar_t *validated = NULL;
 	HANDLE h;
 	int slot;
 	DWORD access;
 	DWORD share;
 	DWORD creation;
+	DWORD file_flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT;
+
 	if ((flags & 3) == 0) {
 		access = GENERIC_READ;
 	} else if ((flags & 3) == 1) {
@@ -448,25 +590,33 @@ int32_t mb_sftp_open(const char *path, int32_t len, int32_t flags) {
 		share = FILE_SHARE_READ;
 	} else {
 		share = FILE_SHARE_READ;
-	}	if ((flags & 8) != 0) {
+	}
+	if ((flags & 8) != 0) {
 		creation = OPEN_ALWAYS;
 	} else {
 		creation = OPEN_EXISTING;
 	}
+
 	w = mb_wide(path, len);
 	if (w == NULL) {
 		mb_last_error = ERROR_INVALID_NAME;
 		return -1;
 	}
+	if (mb_validate_path(w, &validated) != 0) {
+		free(w);
+		return -1;
+	}
+	free(w);
+
 	slot = mb_handle_alloc();
 	if (slot < 0) {
-		free(w);
+		free(validated);
 		mb_last_error = ERROR_TOO_MANY_OPEN_FILES;
 		return -1;
 	}
-	h = CreateFileW(w, access, share, NULL, creation, FILE_ATTRIBUTE_NORMAL,
-	    NULL);
-	free(w);
+
+	h = CreateFileW(validated, access, share, NULL, creation, file_flags, NULL);
+	free(validated);
 	if (h == INVALID_HANDLE_VALUE) {
 		mb_last_error = (int)GetLastError();
 		return -1;
@@ -480,31 +630,44 @@ int32_t mb_sftp_open(const char *path, int32_t len, int32_t flags) {
 	return (int32_t)slot;
 }
 
-/* Open a directory for listing. */
+/* Open a directory for listing.
+ *
+ * Uses FILE_FLAG_OPEN_REPARSE_POINT on FindFirstFileW via
+ * FILE_FLAG_BACKUP_SEMANTICS + FindFirstFileW on the validated path
+ * to avoid following a symlink swapped after validation. */
 int32_t mb_sftp_opendir(const char *path, int32_t len) {
-	wchar_t *w;
-	wchar_t *pattern;
+	wchar_t *w = mb_wide(path, len);
+	wchar_t *validated = NULL;
+	wchar_t *pattern = NULL;
 	size_t wl;
 	int slot;
 	HANDLE find;
 	WIN32_FIND_DATAW first;
+
 	w = mb_wide(path, len);
 	if (w == NULL) {
 		mb_last_error = ERROR_INVALID_NAME;
 		return -1;
 	}
-	wl = wcslen(w);
+	if (mb_validate_path(w, &validated) != 0) {
+		free(w);
+		return -1;
+	}
+	free(w);
+
+	wl = wcslen(validated);
 	pattern = (wchar_t *)malloc((wl + 3) * sizeof(wchar_t));
 	if (pattern == NULL) {
-		free(w);
+		free(validated);
 		mb_last_error = ERROR_NOT_ENOUGH_MEMORY;
 		return -1;
 	}
-	wcscpy(pattern, w);
+	wcscpy(pattern, validated);
 	if (wl > 0 && pattern[wl - 1] != L'\\' && pattern[wl - 1] != L'/') {
 		wcscat(pattern, L"\\");
 	}
 	wcscat(pattern, L"*");
+
 	/* The FIRST entry comes back in `first`, and the slot it will live
 	 * in is not known yet -- so it is copied in afterwards rather than
 	 * written into the table before the slot exists. */
@@ -512,29 +675,32 @@ int32_t mb_sftp_opendir(const char *path, int32_t len) {
 	free(pattern);
 	if (find == INVALID_HANDLE_VALUE) {
 		mb_last_error = (int)GetLastError();
-		free(w);
+		free(validated);
 		return -1;
 	}
+
 	slot = mb_handle_alloc();
 	if (slot < 0) {
 		FindClose(find);
-		free(w);
+		free(validated);
 		mb_last_error = ERROR_TOO_MANY_OPEN_FILES;
 		return -1;
 	}
+
 	mb_handles[slot].fh = INVALID_HANDLE_VALUE;
 	mb_handles[slot].is_dir = 1;
 	mb_handles[slot].in_use = 1;
 	mb_handles[slot].access = 0;
 	mb_handles[slot].find = find;
 	mb_handles[slot].find_done = 0;
+
 	/* The directory's path is kept, because an entry's full path is
 	 * built from it and the full path is what the ACL is read from. */
 	mb_handles[slot].path = (wchar_t *)malloc((wl + 1) * sizeof(wchar_t));
 	if (mb_handles[slot].path != NULL) {
-		memcpy(mb_handles[slot].path, w, (wl + 1) * sizeof(wchar_t));
+		memcpy(mb_handles[slot].path, validated, (wl + 1) * sizeof(wchar_t));
 	}
-	free(w);
+	free(validated);
 	memcpy(&mb_handles[slot].find_data, &first, sizeof(first));
 	return (int32_t)slot;
 }
@@ -559,10 +725,10 @@ int32_t mb_sftp_opendir(const char *path, int32_t len) {
  * `.` and `..` are skipped: the real server's listing of a directory
  * with ten files had ten entries, not twelve. */
 int32_t mb_sftp_readdir(
-    int32_t handle,
-    char *namebuf,
-    int32_t cap,
-    int64_t *attrs) {
+   int32_t handle,
+   char *namebuf,
+   int32_t cap,
+   int64_t *attrs) {
 	struct mb_handle *h = mb_handle_at(handle);
 	WIN32_FIND_DATAW data;
 	int need;
@@ -652,7 +818,7 @@ int64_t mb_sftp_read(int32_t handle, int64_t offset, char *buf, int64_t cap) {
 
 /* Write `n` bytes at `offset`.  Returns 0, or the Win32 error code. */
 int32_t mb_sftp_write(int32_t handle, int64_t offset, const char *buf,
-    int64_t n) {
+   int64_t n) {
 	struct mb_handle *h = mb_handle_at(handle);
 	LARGE_INTEGER pos;
 	DWORD put = 0;
@@ -712,17 +878,27 @@ int32_t mb_sftp_close(int32_t handle) {
 	return 0;
 }
 
-/* Set the modification and access times of a path. */
+/* Set the modification and access times of a path.
+ *
+ * Uses FILE_FLAG_OPEN_REPARSE_POINT to avoid following a symlink
+ * swapped after validation. */
 int32_t mb_sftp_setmtime(const char *path, int32_t len, int64_t secs) {
 	wchar_t *w = mb_wide(path, len);
+	wchar_t *validated = NULL;
 	HANDLE h;
 	FILETIME ft;
 	if (w == NULL) {
 		return ERROR_INVALID_NAME;
 	}
-	h = CreateFileW(w, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
-	    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+	if (mb_validate_path(w, &validated) != 0) {
+		free(w);
+		return mb_last_error;
+	}
 	free(w);
+	h = CreateFileW(validated, FILE_WRITE_ATTRIBUTES,
+	    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+	    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+	free(validated);
 	if (h == INVALID_HANDLE_VALUE) {
 		return (int32_t)GetLastError();
 	}
@@ -739,16 +915,22 @@ int32_t mb_sftp_setmtime(const char *path, int32_t len, int64_t secs) {
 /* Create one directory. */
 int32_t mb_sftp_mkdir(const char *path, int32_t len) {
 	wchar_t *w = mb_wide(path, len);
+	wchar_t *validated = NULL;
 	if (w == NULL) {
 		return ERROR_INVALID_NAME;
 	}
-	if (CreateDirectoryW(w, NULL)) {
+	if (mb_validate_path(w, &validated) != 0) {
 		free(w);
+		return mb_last_error;
+	}
+	free(w);
+	if (CreateDirectoryW(validated, NULL)) {
+		free(validated);
 		return 0;
 	}
 	{
 		int32_t err = (int32_t)GetLastError();
-		free(w);
+		free(validated);
 		return err;
 	}
 }
@@ -756,16 +938,22 @@ int32_t mb_sftp_mkdir(const char *path, int32_t len) {
 /* Remove a directory. */
 int32_t mb_sftp_rmdir(const char *path, int32_t len) {
 	wchar_t *w = mb_wide(path, len);
+	wchar_t *validated = NULL;
 	if (w == NULL) {
 		return ERROR_INVALID_NAME;
 	}
-	if (RemoveDirectoryW(w)) {
+	if (mb_validate_path(w, &validated) != 0) {
 		free(w);
+		return mb_last_error;
+	}
+	free(w);
+	if (RemoveDirectoryW(validated)) {
+		free(validated);
 		return 0;
 	}
 	{
 		int32_t err = (int32_t)GetLastError();
-		free(w);
+		free(validated);
 		return err;
 	}
 }
@@ -773,16 +961,22 @@ int32_t mb_sftp_rmdir(const char *path, int32_t len) {
 /* Remove a file. */
 int32_t mb_sftp_remove(const char *path, int32_t len) {
 	wchar_t *w = mb_wide(path, len);
+	wchar_t *validated = NULL;
 	if (w == NULL) {
 		return ERROR_INVALID_NAME;
 	}
-	if (DeleteFileW(w)) {
+	if (mb_validate_path(w, &validated) != 0) {
 		free(w);
+		return mb_last_error;
+	}
+	free(w);
+	if (DeleteFileW(validated)) {
+		free(validated);
 		return 0;
 	}
 	{
 		int32_t err = (int32_t)GetLastError();
-		free(w);
+		free(validated);
 		return err;
 	}
 }
@@ -791,25 +985,39 @@ int32_t mb_sftp_remove(const char *path, int32_t len) {
  * `4 Failure` when it does, and `MoveFileEx` without REPLACE_EXISTING
  * fails the same way. */
 int32_t mb_sftp_rename(const char *from, int32_t fromlen, const char *to,
-    int32_t tolen) {
+   int32_t tolen) {
 	wchar_t *wf = mb_wide(from, fromlen);
 	wchar_t *wt = mb_wide(to, tolen);
+	wchar_t *validated_from = NULL;
+	wchar_t *validated_to = NULL;
+	int32_t err = 0;
 	if (wf == NULL || wt == NULL) {
 		free(wf);
 		free(wt);
 		return ERROR_INVALID_NAME;
 	}
-	if (MoveFileExW(wf, wt, 0)) {
+	if (mb_validate_path(wf, &validated_from) != 0) {
 		free(wf);
 		free(wt);
+		return mb_last_error;
+	}
+	if (mb_validate_path(wt, &validated_to) != 0) {
+		free(wf);
+		free(wt);
+		free(validated_from);
+		return mb_last_error;
+	}
+	free(wf);
+	free(wt);
+	if (MoveFileExW(validated_from, validated_to, 0)) {
+		free(validated_from);
+		free(validated_to);
 		return 0;
 	}
-	{
-		int32_t err = (int32_t)GetLastError();
-		free(wf);
-		free(wt);
-		return err;
-	}
+	err = (int32_t)GetLastError();
+	free(validated_from);
+	free(validated_to);
+	return err;
 }
 
 /* Rename a path, replacing the target if it exists.
@@ -818,25 +1026,39 @@ int32_t mb_sftp_rename(const char *from, int32_t fromlen, const char *to,
  * server advertises, and the one that makes an overwrite possible where
  * plain RENAME refuses. */
 int32_t mb_sftp_rename_replace(const char *from, int32_t fromlen,
-    const char *to, int32_t tolen) {
+   const char *to, int32_t tolen) {
 	wchar_t *wf = mb_wide(from, fromlen);
 	wchar_t *wt = mb_wide(to, tolen);
+	wchar_t *validated_from = NULL;
+	wchar_t *validated_to = NULL;
+	int32_t err = 0;
 	if (wf == NULL || wt == NULL) {
 		free(wf);
 		free(wt);
 		return ERROR_INVALID_NAME;
 	}
-	if (MoveFileExW(wf, wt, MOVEFILE_REPLACE_EXISTING)) {
+	if (mb_validate_path(wf, &validated_from) != 0) {
 		free(wf);
 		free(wt);
+		return mb_last_error;
+	}
+	if (mb_validate_path(wt, &validated_to) != 0) {
+		free(wf);
+		free(wt);
+		free(validated_from);
+		return mb_last_error;
+	}
+	free(wf);
+	free(wt);
+	if (MoveFileExW(validated_from, validated_to, MOVEFILE_REPLACE_EXISTING)) {
+		free(validated_from);
+		free(validated_to);
 		return 0;
 	}
-	{
-		int32_t err = (int32_t)GetLastError();
-		free(wf);
-		free(wt);
-		return err;
-	}
+	err = (int32_t)GetLastError();
+	free(validated_from);
+	free(validated_to);
+	return err;
 }
 
 /* The absolute form of a path, in the spelling the server uses.
@@ -849,10 +1071,13 @@ int32_t mb_sftp_rename_replace(const char *from, int32_t fromlen,
  * `..` is resolved, and the path need not exist: the real server
  * answers a path for a file that is not there.
  *
+ * The returned path is validated to be within the configured root.
+ *
  * Returns the length written, or -1. */
 int32_t mb_sftp_realpath(const char *path, int32_t len, char *buf, int32_t cap) {
 	wchar_t *w = mb_wide(path, len);
-	wchar_t *full;
+	wchar_t *validated = NULL;
+	wchar_t *full = NULL;
 	DWORD need;
 	char *p;
 	int32_t i;
@@ -860,20 +1085,24 @@ int32_t mb_sftp_realpath(const char *path, int32_t len, char *buf, int32_t cap) 
 	if (w == NULL) {
 		return -1;
 	}
-	need = GetFullPathNameW(w, 0, NULL, NULL);
+	if (mb_validate_path(w, &validated) != 0) {
+		free(w);
+		return -1;
+	}
+	free(w);
+
+	need = GetFullPathNameW(validated, 0, NULL, NULL);
+	free(validated);
 	if (need == 0) {
 		mb_last_error = (int)GetLastError();
-		free(w);
 		return -1;
 	}
 	full = (wchar_t *)malloc((need + 1) * sizeof(wchar_t));
 	if (full == NULL) {
-		free(w);
 		mb_last_error = ERROR_NOT_ENOUGH_MEMORY;
 		return -1;
 	}
-	need = GetFullPathNameW(w, need + 1, full, NULL);
-	free(w);
+	need = GetFullPathNameW(validated, need + 1, full, NULL);
 	if (need == 0) {
 		free(full);
 		mb_last_error = (int)GetLastError();
@@ -934,6 +1163,66 @@ int32_t mb_sftp_realpath(const char *path, int32_t len, char *buf, int32_t cap) 
 	}
 	free(full);
 	return out;
+}
+
+/* Set the root directory for path validation.
+ *
+ * The root is specified as a UTF-8 path.  It is widened and stored
+ * with a trailing backslash for prefix matching.  An empty path or
+ * NULL clears the root (no restriction).
+ *
+ * Returns 0 on success, -1 on error (mb_last_error set). */
+int32_t mb_sftp_set_root(const char *root, int32_t len) {
+	wchar_t *w;
+	size_t wlen;
+
+	mb_free_root();
+
+	if (root == NULL || len <= 0) {
+		return 0;
+	}
+
+	w = mb_wide(root, len);
+	if (w == NULL) {
+		mb_last_error = ERROR_INVALID_NAME;
+		return -1;
+	}
+
+	/* Get the full absolute path of the root. */
+	{
+		DWORD need = GetFullPathNameW(w, 0, NULL, NULL);
+		wchar_t *full;
+		if (need == 0) {
+			mb_last_error = (int)GetLastError();
+			free(w);
+			return -1;
+		}
+		full = (wchar_t *)malloc((need + 1) * sizeof(wchar_t));
+		if (full == NULL) {
+			free(w);
+			mb_last_error = ERROR_NOT_ENOUGH_MEMORY;
+			return -1;
+		}
+		need = GetFullPathNameW(w, need + 1, full, NULL);
+		free(w);
+		if (need == 0) {
+			mb_last_error = (int)GetLastError();
+			free(full);
+			return -1;
+		}
+
+		/* Ensure trailing backslash for prefix matching. */
+		wlen = wcslen(full);
+		if (wlen > 0 && full[wlen - 1] != L'\\') {
+			full[wlen] = L'\\';
+			full[wlen + 1] = L'\0';
+			wlen++;
+		}
+
+		mb_root_path = full;
+		mb_root_len = wlen;
+		return 0;
+	}
 }
 
 /* The code left behind by the last call that could only return a

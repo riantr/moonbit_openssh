@@ -196,6 +196,14 @@ extern "c" fn mb_sftp_realpath(
 ) -> Int32 = "mb_sftp_realpath"
 
 ///|
+/// Set the root directory for path validation.
+///
+/// The root is specified as a UTF-8 path.  An empty path clears the
+/// root (no restriction).  Returns 0 on success, -1 on error.
+#borrow(root)
+extern "c" fn mb_sftp_set_root(root : Bytes, len : Int32) -> Int32 = "mb_sftp_set_root"
+
+///|
 /// The code left behind by the last call that could only return a
 /// value.
 extern "c" fn mb_sftp_last_error() -> Int32 = "mb_sftp_last_error"
@@ -505,6 +513,16 @@ fn native_realpath(path : String) -> String {
     sb.write_char(Int32::unsafe_to_char(buf[i].to_int()))
   }
   sb.to_string()
+}
+
+///|
+/// Set the root directory for path validation.
+///
+/// An empty path clears the root (no restriction).  Returns true on success.
+pub fn native_set_root(root : String) -> Bool {
+  let rb = path_bytes(root)
+  let code = mb_sftp_set_root(Bytes::from_array(rb), rb.length())
+  code == 0
 }
 
 ///|
