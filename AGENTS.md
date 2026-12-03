@@ -13095,3 +13095,66 @@ Adding `C:\Users\hp\.moon\bin` to both AVs' trust zones (together with the
 repository root) is therefore not only about `blackbox_test.exe`: it is also
 what keeps `moon fmt` runnable on this machine.
 
+### Loop #109: the toolchain upgrade, and the three things it cost to find out
+
+The toolchain on this machine was `moon 0.1.20261119` while the CI runner
+had already moved to `moon 0.1.20261126` with `moonc v1.0.0-rc1`.  Two
+binaries in one repository are two answers to "what does the formatter do
+with this file", and `moon fmt --check` is a gate.  So the toolchain was
+upgraded -- and the upgrade is where the real findings are.
+
+**`moon upgrade` is interactive, and the flag that fixes that is not
+documented.**  Run plainly it fails with `Error: IO error: not a terminal`
+before it does anything useful.  `--help` lists only `--force` and `--dev`.
+The flag it wants is `--non-interactive`, which is in the binary but not in
+the help:
+
+```
+moon upgrade --non-interactive --force
+```
+
+**It talks to `cli.moonbitlang.cn`, not `cli.moonbitlang.com`.**  The `.com`
+host answers `403 AccessDenied` from here (an S3 `AccessDenied` document,
+not an HTTP-level block), and its `/version` and `/download/*.zip` keys are
+`404`/`NoSuchKey` as well.  The `.cn` host is an Aliyun OSS bucket and it
+served the whole thing: a 90 MB `moonbit.zip` and a 4.1 MB `core.zip`, then
+a 525-task core bundle build.  Do not hand-assemble `.com` download URLs.
+
+**The last step is the official installer, and the installer wipes
+`~/.moon/bin`.**  `moon upgrade` finishes by invoking
+`https://cli.moonbitlang.cn/install/powershell.ps1`, which keeps **only**
+`moon.exe` there and deletes everything else; `moonc`, `moonrun` and
+`moonfmt` come back by on-demand download.  So a toolchain upgrade also
+removes `proton_cli.exe` (the CEF provisioning CLI) and has to reinstall it.
+
+Two failures worth remembering, because both look like the toolchain's fault
+and are not:
+
+* `Install Failed: MoonBit is currently in use ('moonx.exe')` -- the
+  upgrade process itself still held the file.  Wait for it to exit and run
+  the installer script directly; it then reports "Moonbit installed
+  successfully".
+* the upgrade's staging directory `.install-<hash>/` holds the complete
+  toolchain (`new/bin/moonfmt.exe` among it) before the swap happens.  It
+  is a useful place to look when the swap fails.
+
+After the upgrade this machine had the same three binaries as the runner:
+
+| | before | after |
+|---|---|---|
+| `moon` | 0.1.20261119 (738607b) | 0.1.20261126 (ccd306a) |
+| `moonc` | v0.10.22+124d61d05 | v1.0.0-rc1+3c0520448 |
+| `moonrun` | 0.1.20261119 | 0.1.20261126 |
+
+and `~/.moon/bin/moonfmt.exe` (9,588,405 bytes) came back with it.
+`moon fmt --check` then runs with **no** `MOONFMT_OVERRIDE`, and the tree is
+still clean under it -- which is the point: the local formatter and the
+formatter the gate runs are now the same program.
+
+Re-verified under the new toolchain: `moon update` still does not rewrite
+`moon.mod` (third measurement, same answer); `moon fmt --check` exits 0;
+`cmd/sshd` and `cmd/proton_gui` build with 0 errors; `moon test` gives
+src/sshd 40/40, src/knownhosts 49/49, src/ed25519 23/23, src/hostkey 25/25,
+src/scp 50/50; and `verify_loop41` 29/29, `verify_loop66` 14/14,
+`verify_loop67` 8/8.
+

@@ -14,7 +14,7 @@ filesystem and socket syscalls. `moonbit-community/proton*` is used by
 GUI's fault-injection console: `Val[Html]` components with `create_state`,
 `create_resource`, `Val::switch`, and `Val::assoc` for incremental updates.
 
-- **Branch of record:** `loop41-m2-fault-console` (currently at Loop #104)
+- **Branch of record:** `loop41-m2-fault-console` (currently at Loop #109)
 - **Loop history and every design decision:** [`AGENTS.md`](AGENTS.md) -- read
   this one, it is the actual documentation
 - **License:** MIT -- see [`LICENSE`](LICENSE). Third-party reference code kept
@@ -190,6 +190,25 @@ cmd /c "moon build cmd\sshd --target native"
 `moon check --target native` at the repository root is red by design; see
 *Known gaps*.
 
+**The toolchain is part of the build, and `moon fmt` is where it shows.**
+The MoonBit Windows installer keeps **only** `moon.exe` in `~/.moon/bin` and
+deletes the rest; `moon` fetches `moonc`, `moonrun` and **`moonfmt`** on
+demand. If an antivirus has removed `moonfmt.exe`, `moon fmt` panics with
+"failed to resolve MoonBit tool `moonfmt`" -- and the formatter's version must
+match the toolchain, because a formatter from another release rewrites files
+the current one leaves alone (an old one wanted to add `noraise` to
+`async fn main` in files that are correct as they stand). One command brings
+the whole set up to date:
+
+```powershell
+moon upgrade --non-interactive --force
+```
+
+The flag is **not** in `moon upgrade --help`: without it the command is
+interactive and fails with "IO error: not a terminal". It also talks to
+`cli.moonbitlang.cn` -- `cli.moonbitlang.com` answers `403` from here -- so
+do not hand-assemble download URLs.
+
 ### The local CI, the tag gate and publication
 
 `ci/ci.py` runs everything as named steps and prints one summary line that
@@ -252,6 +271,13 @@ node host\verify_loop103.mjs   # 45 checks -- ssh-copy-id, against the real
                                #   upstream script and a real Windows sshd
 node host\verify_loop104.mjs   # 23 checks -- the server's terminal: pty-req,
                                #   shell, window-change, second-pty disconnect
+node host\verify_loop68.mjs    # 63 checks -- every cmd/* package builds on
+                               #   exactly the target it declares, and the
+                               #   coverage pipeline re-derives its own report
+node host\verify_loop67.mjs    #  8 checks -- the tree is formatted, and the
+                               #   formatter does not eat CJK comments
+node host\verify_loop66.mjs    # 14 checks -- the static-analysis accept table
+                               #   equals what the toolchain actually reports
 node host\verify_loop94.mjs    # 49 checks -- the server, against a real ssh.exe
 node host\verify_loop102.mjs   # 50 checks -- the server's half of `ssh -R`,
                                #   against the real sshd AND a real ssh.exe
@@ -369,3 +395,9 @@ defect every recent loop was written to close.
   it at a time. A second `tcpip-forward` on the same connection is refused
   (the real server allows several), and the address it listens on is chosen
   by the driver rather than by `GatewayPorts`.
+- The `release gate (report only)` CI job has **never run**. Its `if:` asks
+  for `needs.engine-self-check.result`, but the workflow declares no `needs:`
+  at all, so `needs` is empty, the condition is always false, and the job is
+  skipped on every push -- which is why no run has ever reported whether a
+  tag would be allowed. The tag decision itself is unaffected: `ci/release.py`
+  still refuses to create one unless every step that ran passed.
